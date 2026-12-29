@@ -15,8 +15,8 @@ A complete lexer and parser for EventQL (EQL), a query language designed for eve
 
 ## Features
 
-- **Complete EventQL Support**: Parse queries with FROM, WHERE, GROUP BY, ORDER BY, LIMIT, and PROJECT clauses
-- **Rich Expression Language**: Supports arithmetic, comparison, logical operators, and field access
+- **Complete EventQL Support**: Parse queries with FROM, WHERE, GROUP BY, ORDER BY, SKIP, TOP, and PROJECT INTO clauses
+- **Rich Expression Language**: Supports arithmetic, comparison, logical operators, casts, array indexing, and field access
 - **Detailed Error Reporting**: Position-aware error messages with line and column numbers
 - **Type-Safe AST**: Strongly-typed abstract syntax tree for query analysis and execution
 - **Static Analysis**: Provides optional static analysis to catch even more errors before running a query
@@ -44,7 +44,7 @@ EventQL supports querying event streams with a SQL-like syntax:
 FROM e IN events
 WHERE e.price > 100 AND e.category == "electronics"
 ORDER BY e.timestamp DESC
-LIMIT 10
+TOP 10
 PROJECT INTO { id: e.id, price: e.price }
 ```
 

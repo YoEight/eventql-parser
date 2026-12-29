@@ -8,25 +8,28 @@
 //!
 //! - [`Token`] - A token with position information
 //! - [`Sym`] - The symbol/category of a token
-//! - [`Operator`] - Arithmetic, comparison, and logical operators
+//! - [`Operator`] - Arithmetic, comparison, cast, and logical operators
 //! - [`Symbol`] - Structural symbols (parentheses, brackets, etc.)
 
 use nom_locate::LocatedSpan;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 
 /// Symbol type representing the category and value of a token.
 ///
 /// This enum encompasses all the different types of tokens that can appear
 /// in an EventQL query, from keywords and operators to literals and symbols.
-#[derive(Clone, Debug, Copy, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Sym<'a> {
     /// Identifier (variable names, keywords not yet classified)
     Id(&'a str),
-    /// String literal
-    String(&'a str),
-    /// Numeric literal
-    Number(f64),
+    /// String literal (unescaped contents of single- or double-quoted strings)
+    String(Cow<'a, str>),
+    /// 64-bit signed integer literal
+    Int(i64),
+    /// 64-bit floating-point literal
+    Float(f64),
     /// Keyword (FROM, WHERE, etc.)
     Keyword(&'a str),
     /// Operator (+, -, ==, AND, etc.)
@@ -42,7 +45,8 @@ impl Display for Sym<'_> {
         match self {
             Sym::Id(id) => write!(f, "{}", id),
             Sym::String(s) => write!(f, "\"{}\"", s),
-            Sym::Number(n) => write!(f, "{}", n),
+            Sym::Int(n) => write!(f, "{}", n),
+            Sym::Float(n) => write!(f, "{}", n),
             Sym::Keyword(kw) => write!(f, "{}", kw.to_uppercase()),
             Sym::Operator(op) => write!(f, "{}", op),
             Sym::Symbol(sym) => write!(f, "{}", sym),
@@ -54,16 +58,21 @@ impl Display for Sym<'_> {
 /// Operator types for expressions.
 ///
 /// This enum represents all the operators supported in EventQL, including
-/// arithmetic, comparison, and logical operators.
+/// arithmetic, comparison, cast, and logical operators.
 ///
 /// # Operator Precedence
 ///
 /// From highest to lowest precedence:
-/// 1. Unary: `+`, `-`, `NOT`
-/// 2. Multiplicative: `*`, `/`
-/// 3. Additive: `+`, `-`
-/// 4. Comparison: `<`, `<=`, `>`, `>=`, `==`, `!=`
-/// 5. Logical: `AND`, `OR`, `XOR`
+/// 1. Postfix: `.`, `[]`
+/// 2. Unary prefix: `-`, `NOT`
+/// 3. Multiplicative: `*`, `/`, `%`
+/// 4. Additive: `+`, `-`
+/// 5. Cast: `AS`
+/// 6. Relational: `<`, `<=`, `>`, `>=`
+/// 7. Equality & Containment: `==`, `!=`, `CONTAINS`
+/// 8. Logical `AND`
+/// 9. Logical `XOR`
+/// 10. Logical `OR`
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Operator {
     /// Addition operator `+`
@@ -74,6 +83,8 @@ pub enum Operator {
     Mul,
     /// Division operator `/`
     Div,
+    /// Modulo operator `%`
+    Mod,
     /// Equality operator `==`
     Eq,
     /// Inequality operator `!=`
@@ -96,7 +107,7 @@ pub enum Operator {
     Not,
     /// Containment (`array CONTAINS value`)
     Contains,
-    /// Type conversion (`e.foo as STRING`)
+    /// Type conversion (`e.foo AS STRING`)
     As,
 }
 
@@ -107,6 +118,7 @@ impl Display for Operator {
             Operator::Sub => write!(f, "-"),
             Operator::Mul => write!(f, "*"),
             Operator::Div => write!(f, "/"),
+            Operator::Mod => write!(f, "%"),
             Operator::Eq => write!(f, "=="),
             Operator::Neq => write!(f, "!="),
             Operator::Lt => write!(f, "<"),
@@ -175,7 +187,7 @@ pub type Text<'a> = LocatedSpan<&'a str>;
 /// Tokens are the output of lexical analysis and the input to syntactic analysis.
 /// Each token contains a symbol (its type and value) along with its position
 /// in the source code.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Token<'a> {
     /// The symbol (type and value) of this token
     pub sym: Sym<'a>,
@@ -183,4 +195,25 @@ pub struct Token<'a> {
     pub line: u32,
     /// Column number where this token appears (1-indexed)
     pub col: u32,
+    /// Original raw source slice for preserving exact spelling on unrestricted identifiers
+    #[serde(skip)]
+    pub(crate) raw: &'a str,
+}
+
+impl PartialEq for Token<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.sym == other.sym && self.line == other.line && self.col == other.col
+    }
+}
+
+impl<'a> Token<'a> {
+    /// Creates a new token with an empty raw slice (convenience constructor).
+    pub fn new(sym: Sym<'a>, line: u32, col: u32) -> Self {
+        Self {
+            sym,
+            line,
+            col,
+            raw: "",
+        }
+    }
 }

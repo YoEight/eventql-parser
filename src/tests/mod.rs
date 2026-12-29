@@ -1,5 +1,5 @@
 use crate::arena::Arena;
-use crate::ast::{Limit, Order, Query};
+use crate::ast::{Order, Query};
 use crate::prelude::{Type, Typed};
 use crate::token::Operator;
 use crate::{Attrs, ExprRef, Pos, Raw, SourceKind, Value};
@@ -26,13 +26,16 @@ impl ExprView {
 
 #[derive(Debug, Serialize)]
 pub enum ValueView {
-    Number(OrderedFloat<f64>),
+    Int(i64),
+    Float(OrderedFloat<f64>),
     String(String),
     Bool(bool),
+    Null,
     Id(String),
     Array(Vec<ExprView>),
     Record(Vec<FieldView>),
     Access(AccessView),
+    Index(IndexView),
     App(AppView),
     Binary(BinaryView),
     Unary(UnaryView),
@@ -50,6 +53,12 @@ pub struct FieldView {
 pub struct AccessView {
     pub target: Box<ExprView>,
     pub field: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IndexView {
+    pub target: Box<ExprView>,
+    pub index: Box<ExprView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,7 +87,8 @@ pub struct QueryView<A> {
     pub predicate: Option<ExprView>,
     pub group_by: Option<GroupByView>,
     pub order_by: Option<OrderByView>,
-    pub limit: Option<Limit>,
+    pub skip: Option<ExprView>,
+    pub top: Option<ExprView>,
     pub projection: ExprView,
     pub distinct: bool,
     pub meta: A,
@@ -119,9 +129,11 @@ impl ExprRef {
     pub fn view(self, arena: &Arena) -> ExprView {
         let node = arena.exprs.get(self);
         let value = match node.value {
-            Value::Number(n) => ValueView::Number(n),
+            Value::Int(n) => ValueView::Int(n),
+            Value::Float(n) => ValueView::Float(n),
             Value::String(s) => ValueView::String(arena.strings.get(s).to_owned()),
             Value::Bool(b) => ValueView::Bool(b),
+            Value::Null => ValueView::Null,
             Value::Id(id) => ValueView::Id(arena.strings.get(id).to_owned()),
             Value::Array(arr) => {
                 let mut values = Vec::with_capacity(arena.exprs.vec(arr).len());
@@ -141,7 +153,7 @@ impl ExprRef {
                         attrs: field.attrs,
                         name: arena.strings.get(field.name).to_owned(),
                         value: field.expr.view(arena),
-                    })
+                    });
                 }
 
                 ValueView::Record(values)
@@ -149,6 +161,10 @@ impl ExprRef {
             Value::Access(access) => ValueView::Access(AccessView {
                 target: Box::new(access.target.view(arena)),
                 field: arena.strings.get(access.field).to_owned(),
+            }),
+            Value::Index(index) => ValueView::Index(IndexView {
+                target: Box::new(index.target.view(arena)),
+                index: Box::new(index.index.view(arena)),
             }),
             Value::App(app) => {
                 let mut args = Vec::with_capacity(arena.exprs.vec(app.args).len());
@@ -216,7 +232,8 @@ impl<A> Query<A> {
                 expr: o.expr.view(arena),
                 order: o.order,
             }),
-            limit: self.limit,
+            skip: self.skip.map(|e| e.view(arena)),
+            top: self.top.map(|e| e.view(arena)),
             projection: self.projection.view(arena),
             meta: self.meta.project_meta(arena),
             distinct: self.distinct,

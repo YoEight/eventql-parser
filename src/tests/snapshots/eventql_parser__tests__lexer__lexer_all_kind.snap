@@ -1,6 +1,7 @@
 ---
 source: src/tests/lexer.rs
-expression: "tokenize(\"foo != 123(]{.:\")"
+assertion_line: 6
+expression: "session.tokenize(\"foo != 123(]{.:\")"
 ---
 Ok:
   - sym:
@@ -12,7 +13,7 @@ Ok:
     line: 1
     col: 5
   - sym:
-      Number: 123
+      Int: 123
     line: 1
     col: 8
   - sym:

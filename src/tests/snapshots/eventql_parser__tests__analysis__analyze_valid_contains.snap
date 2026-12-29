@@ -1,6 +1,7 @@
 ---
 source: src/tests/analysis.rs
-expression: "query.run_static_analysis(&Default::default())"
+assertion_line: 70
+expression: "query.and_then(|q|\n{ session.run_static_analysis(q).map(|q| q.view(&session.arena)) })"
 ---
 Ok:
   attrs:
@@ -34,19 +35,19 @@ Ok:
                     line: 2
                     col: 8
                 value:
-                  Number: 1
+                  Int: 1
               - attrs:
                   pos:
                     line: 2
                     col: 10
                 value:
-                  Number: 2
+                  Int: 2
               - attrs:
                   pos:
                     line: 2
                     col: 12
                 value:
-                  Number: 3
+                  Int: 3
         operator: Contains
         rhs:
           attrs:
@@ -73,7 +74,8 @@ Ok:
               field: price
   group_by: ~
   order_by: ~
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:

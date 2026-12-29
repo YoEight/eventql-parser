@@ -1,6 +1,7 @@
 ---
 source: src/tests/parser.rs
-expression: parse(tokens.as_slice())
+assertion_line: 64
+expression: query.map(|q| q.view(&session.arena))
 ---
 Ok:
   attrs:
@@ -44,7 +45,7 @@ Ok:
               line: 3
               col: 17
           value:
-            Number: 20
+            Int: 20
   group_by:
     expr:
       attrs:
@@ -84,7 +85,8 @@ Ok:
             value:
               String: foo
   order_by: ~
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:

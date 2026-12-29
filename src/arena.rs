@@ -1,68 +1,169 @@
-use crate::typing::{ArgsRef, Record, Type, TypeRef};
+use crate::typing::{ArgsRef, FunArgs, Record, Type, TypeRef};
 use crate::{Attrs, ExprKey, ExprPtr, ExprRef, Field, RecRef, StrRef, Value, VecRef};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasher;
 use std::ops::Range;
 use unicase::Ascii;
 
-/// An arena-based allocator for interning strings.
-///
-/// Deduplicates strings by hash and returns lightweight [`StrRef`] handles for O(1) lookups.
-#[derive(Default, Serialize)]
-pub(crate) struct StringArena {
-    #[serde(skip_serializing)]
-    hasher: FxBuildHasher,
-
-    cache: FxHashMap<u64, StrRef>,
-    slots: Vec<String>,
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Slot<T> {
+    pub(crate) generation: u32,
+    pub(crate) value: T,
 }
 
-impl StringArena {
-    /// Interns a string and returns its [`StrRef`]. Returns the existing reference if already interned.
-    pub fn alloc(&mut self, value: &str) -> StrRef {
-        match self.cache.entry(self.hasher.hash_one(value)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let key = StrRef(self.slots.len());
-                entry.insert(key);
-                self.slots.push(value.to_owned());
+/// An arena-based allocator for interning strings.
+///
+/// Deduplicates strings with full equality verification on hash buckets, supports
+/// both case-sensitive and ASCII case-insensitive lookups, and tracks generations
+/// so freed handles cannot silently alias newer strings.
+#[derive(Default, Serialize)]
+pub(crate) struct StringArena<H = FxBuildHasher> {
+    #[serde(skip_serializing)]
+    hasher: H,
 
-                key
+    generation: u32,
+    offset: usize,
+
+    exact_cache: FxHashMap<u64, Vec<StrRef>>,
+    nocase_cache: FxHashMap<u64, Vec<StrRef>>,
+    slots: Vec<Slot<String>>,
+}
+
+impl<H: BuildHasher> StringArena<H> {
+    pub fn freeze(&mut self) {
+        self.offset = self.slots.len();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("arena generation overflow");
+    }
+
+    pub fn free_space(&mut self) {
+        if self.slots.len() > self.offset {
+            self.slots.truncate(self.offset);
+            let offset = self.offset;
+
+            for bucket in self.exact_cache.values_mut() {
+                bucket.retain(|sr| sr.idx < offset);
+            }
+            self.exact_cache.retain(|_, bucket| !bucket.is_empty());
+
+            for bucket in self.nocase_cache.values_mut() {
+                bucket.retain(|sr| sr.idx < offset);
+            }
+            self.nocase_cache.retain(|_, bucket| !bucket.is_empty());
+        }
+
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("arena generation overflow");
+    }
+
+    /// Interns a string with exact case matching and returns its [`StrRef`].
+    pub fn alloc(&mut self, value: &str) -> StrRef {
+        let exact_hash = self.hasher.hash_one(value);
+        if let Some(bucket) = self.exact_cache.get(&exact_hash) {
+            for &sr in bucket {
+                if self.slots[sr.idx].value == value {
+                    return sr;
+                }
             }
         }
+
+        let key = StrRef {
+            idx: self.slots.len(),
+            generation: self.generation,
+        };
+        self.slots.push(Slot {
+            generation: self.generation,
+            value: value.to_owned(),
+        });
+        self.exact_cache.entry(exact_hash).or_default().push(key);
+
+        key
     }
 
-    /// If that value has already been interned, it returns the string pointer in the arena.
-    pub fn str_ref(&self, value: &str) -> Option<StrRef> {
-        self.cache.get(&self.hasher.hash_one(value)).copied()
-    }
-
-    /// Interns a string using case-insensitive hashing.
+    /// Interns a string using ASCII case-insensitive matching.
     ///
-    /// Two strings that differ only in ASCII case will resolve to the same [`StrRef`].
+    /// Two strings that differ only in ASCII case resolve to the same [`StrRef`].
     /// The original casing of the first insertion is preserved.
     pub fn alloc_no_case(&mut self, value: &str) -> StrRef {
-        match self.cache.entry(self.hasher.hash_one(Ascii::new(value))) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let key = StrRef(self.slots.len());
-                entry.insert(key);
-                self.slots.push(value.to_owned());
-
-                key
+        let nocase_hash = self.hasher.hash_one(Ascii::new(value));
+        if let Some(bucket) = self.nocase_cache.get(&nocase_hash) {
+            for &sr in bucket {
+                if self.slots[sr.idx].value.eq_ignore_ascii_case(value) {
+                    return sr;
+                }
             }
         }
+
+        let key = StrRef {
+            idx: self.slots.len(),
+            generation: self.generation,
+        };
+        self.slots.push(Slot {
+            generation: self.generation,
+            value: value.to_owned(),
+        });
+        self.nocase_cache.entry(nocase_hash).or_default().push(key);
+
+        key
+    }
+
+    /// Looks up a previously interned exact-case string (such as a record field name,
+    /// string literal, or subject pattern).
+    ///
+    /// For case-insensitive identifiers (variable bindings, function names, and data sources),
+    /// use [`str_ref_no_case`](StringArena::str_ref_no_case).
+    pub fn str_ref(&self, value: &str) -> Option<StrRef> {
+        let exact_hash = self.hasher.hash_one(value);
+        if let Some(bucket) = self.exact_cache.get(&exact_hash) {
+            for &sr in bucket {
+                if self.slots[sr.idx].value == value {
+                    return Some(sr);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Looks up a previously interned string using ASCII case-insensitive matching.
+    pub fn str_ref_no_case(&self, value: &str) -> Option<StrRef> {
+        let nocase_hash = self.hasher.hash_one(Ascii::new(value));
+        if let Some(bucket) = self.nocase_cache.get(&nocase_hash) {
+            for &sr in bucket {
+                if self.slots[sr.idx].value.eq_ignore_ascii_case(value) {
+                    return Some(sr);
+                }
+            }
+        }
+
+        None
     }
 
     /// Retrieves the string associated with the given [`StrRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the [`StrRef`] is out of bounds or belongs to a freed arena generation.
     pub fn get(&self, key: StrRef) -> &str {
-        &self.slots[key.0]
+        let slot = self
+            .slots
+            .get(key.idx)
+            .expect("invalid StrRef index out of bounds");
+        assert_eq!(
+            slot.generation, key.generation,
+            "stale StrRef from a freed arena generation"
+        );
+        &slot.value
     }
 }
 
-/// An expression node stored in the [`ExprArena`].
+/// An expression node stored in the [`Arena`].
 ///
 /// Combines the expression's metadata ([`Attrs`]) with its actual content ([`Value`]).
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -74,29 +175,53 @@ pub struct Expr {
 }
 
 /// An arena-based allocator for EventQL expressions.
-///
-/// The `ExprArena` provides a memory-efficient way to store and manage AST nodes
-/// by using a flat vector and returning lightweight [`ExprRef`] handles.
 #[derive(Default, Serialize)]
 pub(crate) struct ExprArena {
     #[serde(skip_serializing)]
     hasher: FxBuildHasher,
-    exprs: Vec<Expr>,
-    vecs: Vec<Vec<ExprRef>>,
-    recs: Vec<Vec<Field>>,
+
+    generation: u32,
+    expr_offset: usize,
+    vec_offset: usize,
+    rec_offset: usize,
+
+    exprs: Vec<Slot<Expr>>,
+    vecs: Vec<Slot<Vec<ExprRef>>>,
+    recs: Vec<Slot<Vec<Field>>>,
 }
 
 impl ExprArena {
+    pub fn freeze(&mut self) {
+        self.expr_offset = self.exprs.len();
+        self.vec_offset = self.vecs.len();
+        self.rec_offset = self.recs.len();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("arena generation overflow");
+    }
+
+    pub fn free_space(&mut self) {
+        self.exprs.truncate(self.expr_offset);
+        self.vecs.truncate(self.vec_offset);
+        self.recs.truncate(self.rec_offset);
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("arena generation overflow");
+    }
+
     /// Allocates a new expression in the arena.
-    ///
-    /// This method takes an expression's attributes and value, hashes the value
-    /// to create a stable [`ExprKey`], and stores it in the arena. It returns
-    /// an [`ExprRef`] which can be used to retrieve the expression later.
     pub fn alloc(&mut self, attrs: Attrs, value: Value) -> ExprRef {
         let key = ExprKey(self.hasher.hash_one(value));
-
-        let ptr = ExprPtr(self.exprs.len());
-        self.exprs.push(Expr { attrs, value });
+        let ptr = ExprPtr {
+            idx: self.exprs.len(),
+            generation: self.generation,
+        };
+        self.exprs.push(Slot {
+            generation: self.generation,
+            value: Expr { attrs, value },
+        });
 
         ExprRef { key, ptr }
     }
@@ -105,36 +230,63 @@ impl ExprArena {
     ///
     /// # Panics
     ///
-    /// Panics if the [`ExprRef`] contains an invalid pointer that is out of bounds
-    /// of the arena's internal storage.
+    /// Panics if the [`ExprRef`] is out of bounds or belongs to a freed arena generation.
     pub fn get(&self, node_ref: ExprRef) -> Expr {
-        self.exprs[node_ref.ptr.0]
+        let slot = self
+            .exprs
+            .get(node_ref.ptr.idx)
+            .expect("invalid ExprRef index out of bounds");
+        assert_eq!(
+            slot.generation, node_ref.ptr.generation,
+            "stale ExprRef from a freed arena generation"
+        );
+        slot.value
     }
 
     /// Allocates a vector of expression references and returns a [`VecRef`] handle.
     pub fn alloc_vec(&mut self, values: Vec<ExprRef>) -> VecRef {
-        let key = VecRef(self.vecs.len());
-        self.vecs.push(values);
+        let key = VecRef {
+            idx: self.vecs.len(),
+            generation: self.generation,
+        };
+        self.vecs.push(Slot {
+            generation: self.generation,
+            value: values,
+        });
 
         key
     }
 
     /// Allocates a vector of record fields and returns a [`RecRef`] handle.
     pub fn alloc_rec(&mut self, values: Vec<Field>) -> RecRef {
-        let key = RecRef(self.recs.len());
-        self.recs.push(values);
+        let key = RecRef {
+            idx: self.recs.len(),
+            generation: self.generation,
+        };
+        self.recs.push(Slot {
+            generation: self.generation,
+            value: values,
+        });
 
         key
     }
 
     /// Returns the slice of expression references for the given [`VecRef`].
     pub fn vec(&self, ptr: VecRef) -> &[ExprRef] {
-        &self.vecs[ptr.0]
+        let slot = self
+            .vecs
+            .get(ptr.idx)
+            .expect("invalid VecRef index out of bounds");
+        assert_eq!(
+            slot.generation, ptr.generation,
+            "stale VecRef from a freed arena generation"
+        );
+        slot.value.as_slice()
     }
 
     /// Returns the expression reference at index `idx` within the given [`VecRef`].
     pub fn vec_get(&self, ptr: VecRef, idx: usize) -> ExprRef {
-        self.vecs[ptr.0][idx]
+        self.vec(ptr)[idx]
     }
 
     /// Returns an iterator over valid indices for the given [`VecRef`].
@@ -142,14 +294,22 @@ impl ExprArena {
         0..self.vec(ptr).len()
     }
 
-    /// Returns the vector of fields for the given [`RecRef`].
+    /// Returns the slice of fields for the given [`RecRef`].
     pub fn rec(&self, ptr: RecRef) -> &[Field] {
-        self.recs[ptr.0].as_slice()
+        let slot = self
+            .recs
+            .get(ptr.idx)
+            .expect("invalid RecRef index out of bounds");
+        assert_eq!(
+            slot.generation, ptr.generation,
+            "stale RecRef from a freed arena generation"
+        );
+        slot.value.as_slice()
     }
 
     /// Returns the field at index `idx` within the given [`RecRef`].
     pub fn rec_get(&self, ptr: RecRef, idx: usize) -> Field {
-        self.recs[ptr.0][idx]
+        self.rec(ptr)[idx]
     }
 
     /// Returns an iterator over valid indices for the given [`RecRef`].
@@ -158,51 +318,103 @@ impl ExprArena {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RecordSlot {
+    pub(crate) fields: FxHashMap<StrRef, Type>,
+    pub(crate) open: bool,
+    #[serde(skip_serializing)]
+    pub(crate) parents: Vec<usize>,
+}
+
 /// An arena-based allocator for type information.
 ///
 /// Stores and deduplicates types, record definitions, and function argument lists.
 /// Supports freezing to mark a baseline and freeing types allocated after the baseline.
 #[derive(Default, Serialize)]
-pub(crate) struct TypeArena {
+pub(crate) struct TypeArena<H = FxBuildHasher> {
     #[serde(skip_serializing)]
-    args_hasher: FxBuildHasher,
+    args_hasher: H,
 
+    generation: u32,
+    mutation_epoch: u64,
     type_offset: usize,
-    rec_offset: usize,
+    pub(crate) rec_offset: usize,
+    args_offset: usize,
 
     dedup_types: FxHashMap<Type, TypeRef>,
-    dedup_args: FxHashMap<u64, ArgsRef>,
-    types: Vec<Type>,
-    pub(crate) records: Vec<FxHashMap<StrRef, Type>>,
-    pub(crate) args: Vec<Vec<Type>>,
+    dedup_args: FxHashMap<u64, Vec<ArgsRef>>,
+    types: Vec<Slot<Type>>,
+    pub(crate) records: Vec<Slot<RecordSlot>>,
+    pub(crate) args: Vec<Slot<Vec<Type>>>,
+    pub(crate) null_record_fields: rustc_hash::FxHashSet<(usize, StrRef)>,
+    pub(crate) null_array_types: rustc_hash::FxHashSet<usize>,
+    null_array_ref: Option<TypeRef>,
+    #[serde(skip_serializing)]
+    pub(crate) dirty_records: Vec<usize>,
 }
 
-impl TypeArena {
+impl<H: BuildHasher> TypeArena<H> {
     /// Marks the current allocation state as the baseline.
-    ///
-    /// Subsequent calls to [`free_space`](TypeArena::free_space) will deallocate
-    /// only types and records allocated after this point.
     pub fn freeze(&mut self) {
         self.rec_offset = self.records.len();
         self.type_offset = self.types.len();
+        self.args_offset = self.args.len();
+        self.dirty_records.clear();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("arena generation overflow");
     }
 
-    /// Frees types and records allocated after the last [`freeze`](TypeArena::freeze) call.
+    /// Frees types, records, and argument lists allocated after the last [`freeze`](TypeArena::freeze) call.
     pub fn free_space(&mut self) {
-        for tpe in self.types.drain(self.type_offset..) {
-            self.dedup_types.remove(&tpe);
+        let type_offset = self.type_offset;
+        for slot in self.types.drain(type_offset..) {
+            if let Entry::Occupied(entry) = self.dedup_types.entry(slot.value)
+                && entry.get().idx >= type_offset
+            {
+                entry.remove();
+            }
         }
 
-        for _ in self.records.drain(self.rec_offset..) {}
+        self.records.truncate(self.rec_offset);
+        self.dirty_records.clear();
+        let rec_offset = self.rec_offset;
+        self.null_record_fields
+            .retain(|&(rec_id, _)| rec_id < rec_offset);
+        self.null_array_types.retain(|&idx| idx < type_offset);
+        if self.null_array_ref.is_some_and(|r| r.idx >= type_offset) {
+            self.null_array_ref = None;
+        }
+
+        if self.args.len() > self.args_offset {
+            self.args.truncate(self.args_offset);
+            let args_offset = self.args_offset;
+            for bucket in self.dedup_args.values_mut() {
+                bucket.retain(|ar| ar.idx < args_offset);
+            }
+            self.dedup_args.retain(|_, bucket| !bucket.is_empty());
+        }
+
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("arena generation overflow");
     }
 
-    /// Registers a type and returns a deduplicated [`TypeRef`]. Returns the existing reference if already registered.
+    /// Registers a type and returns a deduplicated [`TypeRef`].
     pub fn register_type(&mut self, tpe: Type) -> TypeRef {
         match self.dedup_types.entry(tpe) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
-                let key = TypeRef(self.types.len());
-                self.types.push(tpe);
+                let key = TypeRef {
+                    idx: self.types.len(),
+                    generation: self.generation,
+                };
+                self.types.push(Slot {
+                    generation: self.generation,
+                    value: tpe,
+                });
                 entry.insert(key);
 
                 key
@@ -210,21 +422,153 @@ impl TypeArena {
         }
     }
 
-    /// Allocates a fresh copy of a type. For records, this clones the record definition.
-    pub fn alloc_type(&mut self, tpe: Type) -> Type {
-        if let Type::Record(rec) = tpe {
-            let key = Record {
-                id: self.records.len(),
-                open: rec.open,
-            };
-            // TODO: technically, a deep-clone is needed here, where properties that point to
-            // records should also be allocated as well.
-            self.records.push(self.records[rec.id].clone());
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
 
-            return Type::Record(key);
+    /// Deep-clones `tpe` only if it references any frozen baseline `Record` (`id < rec_offset`).
+    pub fn ensure_mutable_type(&mut self, tpe: Type) -> Type {
+        if self.has_frozen_record(tpe) {
+            self.alloc_type(tpe)
+        } else {
+            tpe
         }
+    }
 
-        tpe
+    fn has_frozen_record(&self, root: Type) -> bool {
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![root];
+        while let Some(tpe) = stack.pop() {
+            match tpe {
+                Type::Record(rec) => {
+                    if rec.id < self.rec_offset {
+                        return true;
+                    }
+                    if visited.insert(rec.id) {
+                        stack.extend(self.get_record(rec).values().copied());
+                    }
+                }
+                Type::Array(elem) => stack.push(self.get_type(elem)),
+                Type::App { args, result, .. } => {
+                    stack.extend(self.get_args(args.values).iter().copied());
+                    stack.push(self.get_type(result));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `root` equals or transitively contains `Record` with `target_id` (iterative DAG occurs-check).
+    pub fn type_references_record(&self, root: Type, target_id: usize) -> bool {
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![root];
+        while let Some(tpe) = stack.pop() {
+            match tpe {
+                Type::Record(rec) => {
+                    if rec.id == target_id {
+                        return true;
+                    }
+                    if visited.insert(rec.id) {
+                        stack.extend(self.get_record(rec).values().copied());
+                    }
+                }
+                Type::Array(elem) => stack.push(self.get_type(elem)),
+                Type::App { args, result, .. } => {
+                    stack.extend(self.get_args(args.values).iter().copied());
+                    stack.push(self.get_type(result));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Allocates a deep, independent copy of a type (preserving internal `Record` DAG sharing)
+    /// so per-query type inference cannot mutate baseline or sibling record definitions.
+    pub fn alloc_type(&mut self, tpe: Type) -> Type {
+        let mut memo = FxHashMap::default();
+        self.alloc_type_inner(tpe, &mut memo)
+    }
+
+    fn alloc_type_inner(&mut self, tpe: Type, memo: &mut FxHashMap<usize, Record>) -> Type {
+        match tpe {
+            Type::Record(rec) => {
+                if let Some(&cloned_rec) = memo.get(&rec.id) {
+                    return Type::Record(cloned_rec);
+                }
+
+                let is_open = self.is_record_open(rec);
+                let fields: Vec<(StrRef, Type)> =
+                    self.get_record(rec).iter().map(|(&k, &v)| (k, v)).collect();
+
+                let mut cloned_map =
+                    FxHashMap::with_capacity_and_hasher(fields.len(), FxBuildHasher);
+                let mut null_keys = Vec::new();
+                for (k, v) in fields {
+                    if self.null_record_fields.contains(&(rec.id, k)) {
+                        null_keys.push(k);
+                    }
+                    cloned_map.insert(k, self.alloc_type_inner(v, memo));
+                }
+
+                let new_id = self.records.len();
+                let key = Record {
+                    id: new_id,
+                    generation: self.generation,
+                    open: is_open,
+                };
+                let child_vals: Vec<Type> = cloned_map.values().copied().collect();
+                self.records.push(Slot {
+                    generation: self.generation,
+                    value: RecordSlot {
+                        fields: cloned_map,
+                        open: is_open,
+                        parents: Vec::new(),
+                    },
+                });
+                for val in child_vals {
+                    self.link_child_records(new_id, val);
+                }
+                for k in null_keys {
+                    self.null_record_fields.insert((new_id, k));
+                }
+                memo.insert(rec.id, key);
+
+                Type::Record(key)
+            }
+            Type::Array(elem_ref) => {
+                if self.null_array_types.contains(&elem_ref.idx) {
+                    return self.alloc_null_array();
+                }
+                let elem = self.get_type(elem_ref);
+                let cloned_elem = self.alloc_type_inner(elem, memo);
+                Type::Array(self.register_type(cloned_elem))
+            }
+            Type::App {
+                args,
+                result,
+                aggregate,
+            } => {
+                let arg_vec: Vec<Type> = self.get_args(args.values).to_vec();
+                let mut cloned_args = Vec::with_capacity(arg_vec.len());
+                for arg in arg_vec {
+                    cloned_args.push(self.alloc_type_inner(arg, memo));
+                }
+                let res_tpe = self.get_type(result);
+                let cloned_res = self.alloc_type_inner(res_tpe, memo);
+
+                Type::App {
+                    args: FunArgs {
+                        values: self.alloc_args(&cloned_args),
+                        needed: args.needed,
+                    },
+                    result: self.register_type(cloned_res),
+                    aggregate,
+                }
+            }
+            other => other,
+        }
     }
 
     /// Creates an array type containing elements of the given type.
@@ -232,60 +576,194 @@ impl TypeArena {
         Type::Array(self.register_type(tpe))
     }
 
-    /// Allocates a new record type from a map of field names to types.
-    pub fn alloc_record(&mut self, record: FxHashMap<StrRef, Type>) -> Record {
-        let key = Record {
-            id: self.records.len(),
-            open: false,
+    /// Allocates or reuses the canonical array type representing a non-empty array literal of `NULL` elements.
+    pub fn alloc_null_array(&mut self) -> Type {
+        if let Some(key) = self.null_array_ref {
+            return Type::Array(key);
+        }
+        let idx = self.types.len();
+        let key = TypeRef {
+            idx,
+            generation: self.generation,
         };
-        self.records.push(record);
-        key
+        self.types.push(Slot {
+            generation: self.generation,
+            value: Type::Unspecified,
+        });
+        self.null_array_types.insert(idx);
+        self.null_array_ref = Some(key);
+        Type::Array(key)
     }
 
-    /// Allocates a new open record type from a map of field names to types. An open record type is
-    /// a record type that doesn't fail typechecking if we try to access a field that isn't defined yet.
-    pub fn alloc_open_record(&mut self, record: FxHashMap<StrRef, Type>) -> Record {
-        let key = Record {
-            id: self.records.len(),
-            open: true,
-        };
-        self.records.push(record);
-        key
-    }
-
-    /// Allocates a deduplicated list of function argument types and returns an [`ArgsRef`].
-    pub fn alloc_args(&mut self, args: &[Type]) -> ArgsRef {
-        let hash = self.args_hasher.hash_one(args);
-
-        match self.dedup_args.entry(hash) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let key = ArgsRef(self.args.len());
-                entry.insert(key);
-                self.args.push(args.to_vec());
-
-                key
+    fn link_child_records(&mut self, parent_id: usize, root_val: Type) {
+        if parent_id < self.rec_offset {
+            return;
+        }
+        let mut stack = vec![root_val];
+        while let Some(tpe) = stack.pop() {
+            match tpe {
+                Type::Record(child) => {
+                    if child.id >= self.rec_offset {
+                        let parents = &mut self.records[child.id].value.parents;
+                        if !parents.contains(&parent_id) {
+                            parents.push(parent_id);
+                        }
+                    }
+                }
+                Type::Array(elem) => stack.push(self.get_type(elem)),
+                Type::App { args, result, .. } => {
+                    stack.extend(self.get_args(args.values).iter().copied());
+                    stack.push(self.get_type(result));
+                }
+                _ => {}
             }
         }
     }
 
+    /// Allocates a new closed record type from a map of field names to types.
+    pub fn alloc_record(&mut self, record: FxHashMap<StrRef, Type>) -> Record {
+        let new_id = self.records.len();
+        let key = Record {
+            id: new_id,
+            generation: self.generation,
+            open: false,
+        };
+        let child_vals: Vec<Type> = record.values().copied().collect();
+        self.records.push(Slot {
+            generation: self.generation,
+            value: RecordSlot {
+                fields: record,
+                open: false,
+                parents: Vec::new(),
+            },
+        });
+        for val in child_vals {
+            self.link_child_records(new_id, val);
+        }
+        key
+    }
+
+    /// Allocates a new open record type from a map of field names to types.
+    pub fn alloc_open_record(&mut self, record: FxHashMap<StrRef, Type>) -> Record {
+        let new_id = self.records.len();
+        let key = Record {
+            id: new_id,
+            generation: self.generation,
+            open: true,
+        };
+        let child_vals: Vec<Type> = record.values().copied().collect();
+        self.records.push(Slot {
+            generation: self.generation,
+            value: RecordSlot {
+                fields: record,
+                open: true,
+                parents: Vec::new(),
+            },
+        });
+        for val in child_vals {
+            self.link_child_records(new_id, val);
+        }
+        key
+    }
+
+    /// Allocates a collision-checked deduplicated list of function argument types.
+    pub fn alloc_args(&mut self, args: &[Type]) -> ArgsRef {
+        let hash = self.args_hasher.hash_one(args);
+        if let Some(bucket) = self.dedup_args.get(&hash) {
+            for &ar in bucket {
+                if self.args[ar.idx].value == args {
+                    return ar;
+                }
+            }
+        }
+
+        let key = ArgsRef {
+            idx: self.args.len(),
+            generation: self.generation,
+        };
+        self.args.push(Slot {
+            generation: self.generation,
+            value: args.to_vec(),
+        });
+        self.dedup_args.entry(hash).or_default().push(key);
+
+        key
+    }
+
     /// Retrieves the type for the given [`TypeRef`].
     pub fn get_type(&self, key: TypeRef) -> Type {
-        self.types[key.0]
+        let slot = self
+            .types
+            .get(key.idx)
+            .expect("invalid TypeRef index out of bounds");
+        assert_eq!(
+            slot.generation, key.generation,
+            "stale TypeRef from a freed arena generation"
+        );
+        slot.value
     }
 
     /// Returns the field map for the given record.
     pub fn get_record(&self, key: Record) -> &FxHashMap<StrRef, Type> {
-        &self.records[key.id]
+        let slot = self
+            .records
+            .get(key.id)
+            .expect("invalid Record index out of bounds");
+        assert_eq!(
+            slot.generation, key.generation,
+            "stale Record handle from a freed arena generation"
+        );
+        &slot.value.fields
+    }
+
+    /// Returns whether `key` is currently an open (extensible) record in the arena.
+    pub fn is_record_open(&self, key: Record) -> bool {
+        let slot = self
+            .records
+            .get(key.id)
+            .expect("invalid Record index out of bounds");
+        assert_eq!(
+            slot.generation, key.generation,
+            "stale Record handle from a freed arena generation"
+        );
+        slot.value.open
+    }
+
+    /// Closes an open record so subsequent accesses to undeclared fields are rejected.
+    pub fn close_record(&mut self, record: Record) {
+        assert!(
+            record.id >= self.rec_offset,
+            "attempted to close a frozen baseline Record"
+        );
+        let slot = self
+            .records
+            .get_mut(record.id)
+            .expect("invalid Record index out of bounds");
+        assert_eq!(
+            slot.generation, record.generation,
+            "stale Record handle from a freed arena generation"
+        );
+        if slot.value.open {
+            slot.value.open = false;
+            self.mutation_epoch += 1;
+        }
     }
 
     /// Returns the argument type slice for the given [`ArgsRef`].
     pub fn get_args(&self, key: ArgsRef) -> &[Type] {
-        self.args[key.0].as_slice()
+        let slot = self
+            .args
+            .get(key.idx)
+            .expect("invalid ArgsRef index out of bounds");
+        assert_eq!(
+            slot.generation, key.generation,
+            "stale ArgsRef from a freed arena generation"
+        );
+        slot.value.as_slice()
     }
 
     /// Returns an iterator over valid indices for the given [`ArgsRef`].
-    pub fn args_idxes(&self, key: ArgsRef) -> impl Iterator<Item = usize> + use<> {
+    pub fn args_idxes(&self, key: ArgsRef) -> Range<usize> {
         0..self.get_args(key).len()
     }
 
@@ -296,7 +774,7 @@ impl TypeArena {
 
     /// Returns the type of a field in the given record, or `None` if the field doesn't exist.
     pub fn record_get(&self, record: Record, field: StrRef) -> Option<Type> {
-        self.records[record.id].get(&field).copied()
+        self.get_record(record).get(&field).copied()
     }
 
     /// Checks whether two records have the exact same set of field names.
@@ -304,21 +782,11 @@ impl TypeArena {
         let rec_a = self.get_record(rec_a);
         let rec_b = self.get_record(rec_b);
 
-        if rec_a.is_empty() && rec_b.is_empty() {
-            return true;
-        }
-
         if rec_a.len() != rec_b.len() {
             return false;
         }
 
-        for bk in rec_b.keys() {
-            if !rec_a.contains_key(bk) {
-                return false;
-            }
-        }
-
-        true
+        rec_b.keys().all(|bk| rec_a.contains_key(bk))
     }
 
     /// Creates an empty open record type.
@@ -327,13 +795,62 @@ impl TypeArena {
     }
 
     /// Sets the type of a field in the given record, inserting or updating as needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `record` is out of bounds, belongs to a freed generation, refers to
+    /// an immutable frozen baseline record, or would introduce a cyclic record reference.
     pub fn record_set(&mut self, record: Record, field: StrRef, value: Type) {
-        self.records[record.id].insert(field, value);
+        assert!(
+            record.id >= self.rec_offset,
+            "attempted to mutate a frozen baseline Record"
+        );
+        assert!(
+            !self.type_references_record(value, record.id),
+            "attempted to create a cyclic Record type"
+        );
+        let slot = self
+            .records
+            .get_mut(record.id)
+            .expect("invalid Record index out of bounds");
+        assert_eq!(
+            slot.generation, record.generation,
+            "stale Record handle from a freed arena generation"
+        );
+        if slot.value.fields.insert(field, value) != Some(value) {
+            if !matches!(value, Type::Unspecified) {
+                self.null_record_fields.remove(&(record.id, field));
+            }
+            self.mutation_epoch += 1;
+            if matches!(value, Type::Record(_) | Type::Array(_) | Type::App { .. }) {
+                self.link_child_records(record.id, value);
+                self.dirty_records.push(record.id);
+            }
+        }
+    }
+
+    /// Marks an `Unspecified` field on a mutable record as known-`Null`, bumping `mutation_epoch` if newly marked.
+    pub fn mark_record_field_null(&mut self, record: Record, field: StrRef) {
+        assert!(
+            record.id >= self.rec_offset,
+            "attempted to mutate a frozen baseline Record"
+        );
+        let slot = self
+            .records
+            .get(record.id)
+            .expect("invalid Record index out of bounds");
+        assert_eq!(
+            slot.generation, record.generation,
+            "stale Record handle from a freed arena generation"
+        );
+        if self.null_record_fields.insert((record.id, field)) {
+            self.mutation_epoch += 1;
+        }
     }
 
     /// Returns the number of fields in the given record.
     pub fn record_len(&self, record: Record) -> usize {
-        self.records[record.id].len()
+        self.get_record(record).len()
     }
 }
 
@@ -346,13 +863,18 @@ pub struct Arena {
 }
 
 impl Arena {
-    /// Freezes the type arena to mark the current state as baseline.
+    /// Freezes all sub-arenas (expressions, strings, and types) to mark the current state as baseline.
     pub fn freeze(&mut self) {
+        self.exprs.freeze();
+        self.strings.freeze();
         self.types.freeze();
     }
 
-    /// Frees types allocated after the last freeze, reclaiming memory for reuse.
+    /// Frees expressions, strings, and types allocated after the last [`freeze`](Arena::freeze),
+    /// reclaiming per-query memory and advancing the generation counter to invalidate stale handles.
     pub fn free_space(&mut self) {
+        self.exprs.free_space();
+        self.strings.free_space();
         self.types.free_space();
     }
 
@@ -361,9 +883,18 @@ impl Arena {
         self.strings.get(key)
     }
 
-    /// If that value has already been interned, it returns the string pointer in the arena.
+    /// Returns the [`StrRef`] if `key` has already been interned with exact case matching
+    /// (such as record field names, string literals, and subject patterns).
+    ///
+    /// For case-insensitive identifiers (bindings in [`Scope`](crate::prelude::Scope),
+    /// functions, and data sources), use [`str_ref_no_case`](Arena::str_ref_no_case).
     pub fn str_ref(&self, key: &str) -> Option<StrRef> {
         self.strings.str_ref(key)
+    }
+
+    /// Returns the [`StrRef`] if `key` has already been interned using ASCII case-insensitive matching.
+    pub fn str_ref_no_case(&self, key: &str) -> Option<StrRef> {
+        self.strings.str_ref_no_case(key)
     }
 
     /// Retrieves the expression node associated with the given [`ExprRef`].
@@ -386,7 +917,7 @@ impl Arena {
         self.exprs.rec(key)
     }
 
-    /// Returns the map of type record fields for the given type [`Record`]
+    /// Returns the map of type record fields for the given type [`Record`].
     pub fn get_type_rec(&self, key: Record) -> &FxHashMap<StrRef, Type> {
         self.types.get_record(key)
     }

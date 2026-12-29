@@ -1,6 +1,7 @@
 ---
 source: src/tests/analysis.rs
-expression: "query.map(|q|\n{\n    q.run_static_analysis(&arena, &Default::default()).map(|q| q.view(&arena))\n})"
+assertion_line: 93
+expression: "query.map(|q|\n{ session.run_static_analysis(q).map(|q| q.view(&session.arena)) })"
 ---
 Ok:
   Ok:
@@ -19,7 +20,8 @@ Ok:
     predicate: ~
     group_by: ~
     order_by: ~
-    limit: ~
+    skip: ~
+    top: ~
     projection:
       attrs:
         pos:

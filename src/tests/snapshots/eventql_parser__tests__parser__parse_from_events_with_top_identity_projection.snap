@@ -1,6 +1,7 @@
 ---
 source: src/tests/parser.rs
-expression: parse(tokens.as_slice())
+assertion_line: 32
+expression: query.map(|q| q.view(&session.arena))
 ---
 Ok:
   attrs:
@@ -34,8 +35,14 @@ Ok:
               Id: e
           field: time
     order: Desc
-  limit:
-    Top: 100
+  skip: ~
+  top:
+    attrs:
+      pos:
+        line: 3
+        col: 5
+    value:
+      Int: 100
   projection:
     attrs:
       pos:

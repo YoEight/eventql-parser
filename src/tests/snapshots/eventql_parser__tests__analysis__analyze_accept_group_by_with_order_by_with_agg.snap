@@ -1,5 +1,6 @@
 ---
 source: src/tests/analysis.rs
+assertion_line: 358
 expression: "query.and_then(|q|\n{ session.run_static_analysis(q).map(|q| q.view(&session.arena)) })"
 ---
 Ok:
@@ -74,7 +75,8 @@ Ok:
                         field: data
                   field: salary
     order: Asc
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:

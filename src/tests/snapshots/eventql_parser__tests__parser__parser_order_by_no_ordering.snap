@@ -1,6 +1,7 @@
 ---
 source: src/tests/parser.rs
-expression: parse(tokens.as_slice())
+assertion_line: 106
+expression: query.map(|q| q.view(&session.arena))
 ---
 Ok:
   attrs:
@@ -42,7 +43,8 @@ Ok:
                 field: data
           field: price
     order: Asc
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:
