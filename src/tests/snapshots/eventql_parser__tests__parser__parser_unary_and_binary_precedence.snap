@@ -1,0 +1,308 @@
+---
+source: src/tests/parser.rs
+expression: query.view(&session.arena)
+---
+attrs:
+  pos:
+    line: 1
+    col: 1
+sources:
+  - binding:
+      name: e
+      pos:
+        line: 1
+        col: 6
+    kind:
+      Name: events
+predicate:
+  attrs:
+    pos:
+      line: 1
+      col: 24
+  value:
+    Binary:
+      lhs:
+        attrs:
+          pos:
+            line: 1
+            col: 24
+        value:
+          Binary:
+            lhs:
+              attrs:
+                pos:
+                  line: 1
+                  col: 24
+              value:
+                Unary:
+                  operator: Not
+                  expr:
+                    attrs:
+                      pos:
+                        line: 1
+                        col: 28
+                    value:
+                      Access:
+                        target:
+                          attrs:
+                            pos:
+                              line: 1
+                              col: 28
+                          value:
+                            Id: e
+                        field: deleted
+            operator: And
+            rhs:
+              attrs:
+                pos:
+                  line: 1
+                  col: 42
+              value:
+                Access:
+                  target:
+                    attrs:
+                      pos:
+                        line: 1
+                        col: 42
+                    value:
+                      Id: e
+                  field: active
+      operator: Or
+      rhs:
+        attrs:
+          pos:
+            line: 1
+            col: 54
+        value:
+          Binary:
+            lhs:
+              attrs:
+                pos:
+                  line: 1
+                  col: 54
+              value:
+                Access:
+                  target:
+                    attrs:
+                      pos:
+                        line: 1
+                        col: 54
+                    value:
+                      Id: e
+                  field: admin
+            operator: Xor
+            rhs:
+              attrs:
+                pos:
+                  line: 1
+                  col: 66
+              value:
+                Access:
+                  target:
+                    attrs:
+                      pos:
+                        line: 1
+                        col: 66
+                    value:
+                      Id: e
+                  field: guest
+group_by: ~
+order_by: ~
+skip: ~
+top: ~
+projection:
+  attrs:
+    pos:
+      line: 1
+      col: 87
+  value:
+    Record:
+      - attrs:
+          pos:
+            line: 1
+            col: 89
+        name: a
+        value:
+          attrs:
+            pos:
+              line: 1
+              col: 92
+          value:
+            Binary:
+              lhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 92
+                value:
+                  Unary:
+                    operator: Sub
+                    expr:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 93
+                      value:
+                        Int: 1
+              operator: Add
+              rhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 97
+                value:
+                  Int: 2
+      - attrs:
+          pos:
+            line: 1
+            col: 100
+        name: b
+        value:
+          attrs:
+            pos:
+              line: 1
+              col: 103
+          value:
+            Binary:
+              lhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 103
+                value:
+                  Array:
+                    - attrs:
+                        pos:
+                          line: 1
+                          col: 104
+                      value:
+                        Int: 1
+                    - attrs:
+                        pos:
+                          line: 1
+                          col: 107
+                      value:
+                        Int: 2
+                    - attrs:
+                        pos:
+                          line: 1
+                          col: 110
+                      value:
+                        Int: 3
+              operator: Contains
+              rhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 122
+                value:
+                  Binary:
+                    lhs:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 122
+                      value:
+                        Int: 1
+                    operator: Add
+                    rhs:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 126
+                      value:
+                        Int: 2
+      - attrs:
+          pos:
+            line: 1
+            col: 129
+        name: c
+        value:
+          attrs:
+            pos:
+              line: 1
+              col: 132
+          value:
+            Binary:
+              lhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 132
+                value:
+                  Binary:
+                    lhs:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 132
+                      value:
+                        Int: 1
+                    operator: Add
+                    rhs:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 136
+                      value:
+                        Int: 2
+              operator: As
+              rhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 141
+                value:
+                  Id: STRING
+      - attrs:
+          pos:
+            line: 1
+            col: 149
+        name: d
+        value:
+          attrs:
+            pos:
+              line: 1
+              col: 152
+          value:
+            Binary:
+              lhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 152
+                value:
+                  Binary:
+                    lhs:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 152
+                      value:
+                        Access:
+                          target:
+                            attrs:
+                              pos:
+                                line: 1
+                                col: 152
+                            value:
+                              Id: e
+                          field: x
+                    operator: As
+                    rhs:
+                      attrs:
+                        pos:
+                          line: 1
+                          col: 159
+                      value:
+                        Id: INT
+              operator: Add
+              rhs:
+                attrs:
+                  pos:
+                    line: 1
+                    col: 165
+                value:
+                  Int: 1
+distinct: false
+meta: ~

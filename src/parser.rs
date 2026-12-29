@@ -2,24 +2,28 @@
 //!
 //! This module provides the parser that converts a sequence of tokens into
 //! an abstract syntax tree (AST). The parser implements a recursive descent
-//! parser with operator precedence for expressions.
+//! parser with Pratt operator precedence for expressions.
 //!
 //! # Main Function
 //!
-//! - [`parse`] - Convert a slice of tokens into a Query AST
+//! - [`parse`] - Convert a slice of tokens into a [`Query`] AST
 
 use crate::arena::Arena;
 use crate::ast::{
-    Access, App, Attrs, Binary, Field, Limit, Order, OrderBy, Query, Source, SourceKind, Unary,
+    Access, App, Attrs, Binary, Field, Index, Order, OrderBy, Query, Source, SourceKind, Unary,
     Value,
 };
 use crate::error::ParserError;
 use crate::token::{Operator, Sym, Symbol, Token};
 use crate::{Binding, ExprRef, GroupBy, Raw, StrRef};
+use ordered_float::OrderedFloat;
+use rustc_hash::FxHashMap;
+
+const MAX_RECURSION_DEPTH: usize = 128;
+const MAX_AST_DEPTH: usize = 256;
+const PREFIX_BINDING_POWER: u64 = 60;
 
 /// Result type for parser operations.
-///
-/// This is a convenience alias for `Result<T, ParserError>`.
 pub type ParseResult<A> = Result<A, ParserError>;
 
 /// A parser for EventQL expressions and queries.
@@ -30,6 +34,10 @@ pub struct Parser<'a> {
     input: &'a [Token<'a>],
     arena: &'a mut Arena,
     offset: usize,
+    depth: usize,
+    query_depth: usize,
+    expr_heights: FxHashMap<usize, usize>,
+    fallback_eof: Token<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -44,32 +52,165 @@ impl<'a> Parser<'a> {
     /// let tokens = session.tokenize("1 + 2").unwrap();
     /// ```
     pub fn new(arena: &'a mut Arena, input: &'a [Token<'a>]) -> Self {
+        let (line, col) = input.last().map_or((1, 1), |tok| (tok.line, tok.col));
         Self {
             arena,
             input,
             offset: 0,
+            depth: 0,
+            query_depth: 0,
+            expr_heights: FxHashMap::default(),
+            fallback_eof: Token::new(Sym::Eof, line, col),
         }
     }
 
-    fn peek<'b>(&'b self) -> Token<'a> {
-        self.input[self.offset]
+    /// Returns `true` if the parser has reached the end of the token stream.
+    pub fn is_eof(&self) -> bool {
+        matches!(self.peek().sym, Sym::Eof)
     }
 
-    fn shift<'b>(&'b mut self) -> Token<'a> {
-        let res = self.input[self.offset];
+    fn peek(&self) -> &Token<'a> {
+        self.input.get(self.offset).unwrap_or(&self.fallback_eof)
+    }
 
-        if self.offset + 1 < self.input.len() {
-            self.offset += 1;
+    fn peek_next(&self) -> &Token<'a> {
+        self.input
+            .get(self.offset.saturating_add(1))
+            .unwrap_or(&self.fallback_eof)
+    }
+
+    fn shift(&mut self) -> Token<'a> {
+        if let Some(tok) = self.input.get(self.offset) {
+            if !matches!(tok.sym, Sym::Eof) {
+                self.offset += 1;
+            }
+            tok.clone()
+        } else {
+            self.fallback_eof.clone()
+        }
+    }
+
+    fn peek_keyword(&self, keyword: &str) -> bool {
+        match &self.peek().sym {
+            Sym::Id(name) | Sym::Keyword(name) => name.eq_ignore_ascii_case(keyword),
+            _ => false,
+        }
+    }
+
+    fn eat_keyword(&mut self, keyword: &str) -> bool {
+        if self.peek_keyword(keyword) {
+            self.shift();
+            return true;
         }
 
-        res
+        false
     }
 
-    fn parse_ident(&mut self) -> ParseResult<StrRef> {
+    fn enter_recursion(&mut self) -> ParseResult<()> {
+        if self.depth >= MAX_RECURSION_DEPTH {
+            let tok = self.peek();
+            return Err(ParserError::RecursionLimitExceeded(tok.line, tok.col));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn expr_height(&self, expr: ExprRef) -> usize {
+        self.expr_heights.get(&expr.ptr.idx).copied().unwrap_or(1)
+    }
+
+    fn alloc_expr(
+        &mut self,
+        attrs: Attrs,
+        value: Value,
+        err_pos: (u32, u32),
+    ) -> ParseResult<ExprRef> {
+        let child_height = match value {
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Id(_) => 0,
+            Value::Group(inner) => self.expr_height(inner),
+            Value::Unary(Unary { expr, .. }) => self.expr_height(expr),
+            Value::Access(Access { target, .. }) => self.expr_height(target),
+            Value::Index(Index { target, index }) => {
+                self.expr_height(target).max(self.expr_height(index))
+            }
+            Value::Binary(Binary { lhs, rhs, .. }) => {
+                self.expr_height(lhs).max(self.expr_height(rhs))
+            }
+            Value::Array(vec_ref) | Value::App(App { args: vec_ref, .. }) => self
+                .arena
+                .exprs
+                .vec(vec_ref)
+                .iter()
+                .map(|&e| self.expr_height(e))
+                .max()
+                .unwrap_or(0),
+            Value::Record(rec_ref) => self
+                .arena
+                .exprs
+                .rec(rec_ref)
+                .iter()
+                .map(|f| self.expr_height(f.expr))
+                .max()
+                .unwrap_or(0),
+        };
+
+        let height = child_height + 1;
+        if self.query_depth + height > MAX_AST_DEPTH {
+            return Err(ParserError::RecursionLimitExceeded(err_pos.0, err_pos.1));
+        }
+
+        let expr_ref = self.arena.exprs.alloc(attrs, value);
+        self.expr_heights.insert(expr_ref.ptr.idx, height);
+        Ok(expr_ref)
+    }
+
+    /// Parses an unrestricted identifier (allowed after `.` and as map keys in `{ key: expr }`),
+    /// permitting EventQL keywords and word operators as field names.
+    fn parse_unrestricted_ident(&mut self) -> ParseResult<StrRef> {
         let token = self.shift();
 
-        if let Sym::Id(id) = token.sym {
-            return Ok(self.arena.strings.alloc(id));
+        match &token.sym {
+            Sym::Id(id) | Sym::Keyword(id) => Ok(self.arena.strings.alloc(id)),
+            Sym::Operator(op)
+                if matches!(
+                    op,
+                    Operator::And
+                        | Operator::Or
+                        | Operator::Xor
+                        | Operator::Not
+                        | Operator::Contains
+                        | Operator::As
+                ) =>
+            {
+                if token.raw.is_empty() {
+                    let s = op.to_string();
+                    Ok(self.arena.strings.alloc(&s))
+                } else {
+                    Ok(self.arena.strings.alloc(token.raw))
+                }
+            }
+            _ => Err(ParserError::ExpectedIdent(
+                token.line,
+                token.col,
+                token.sym.to_string(),
+            )),
+        }
+    }
+
+    /// Parses a restricted identifier (variables, bindings, source names, function names),
+    /// rejecting reserved EventQL clause keywords.
+    fn parse_restricted_ident(&mut self) -> ParseResult<(Token<'a>, &'a str)> {
+        let token = self.shift();
+
+        if let Sym::Id(id) = token.sym
+            && !is_reserved_keyword(id)
+        {
+            return Ok((token, id));
         }
 
         Err(ParserError::ExpectedIdent(
@@ -80,66 +221,65 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_source_kind(&mut self) -> ParseResult<SourceKind<Raw>> {
-        let token = self.shift();
-        match token.sym {
-            Sym::Id(id) => Ok(SourceKind::Name(self.arena.strings.alloc_no_case(id))),
-            Sym::String(sub) => Ok(SourceKind::Subject(self.arena.strings.alloc(sub))),
+        let next = self.peek();
+        match &next.sym {
+            Sym::Id(id) if !is_reserved_keyword(id) => {
+                let id = *id;
+                self.shift();
+                Ok(SourceKind::Name(self.arena.strings.alloc_no_case(id)))
+            }
+            Sym::String(_) => {
+                let token = self.shift();
+                let Sym::String(sub) = token.sym else {
+                    unreachable!()
+                };
+                Ok(SourceKind::Subject(self.arena.strings.alloc(sub.as_ref())))
+            }
             Sym::Symbol(Symbol::OpenParen) => {
+                self.shift();
                 let query = self.parse_query()?;
-                expect_symbol(self.shift(), Symbol::CloseParen)?;
+                expect_symbol(&self.shift(), Symbol::CloseParen)?;
 
                 Ok(SourceKind::Subquery(Box::new(query)))
             }
-            _ => Err(ParserError::UnexpectedToken(
-                token.line,
-                token.col,
-                token.sym.to_string(),
-            )),
+            _ => {
+                let token = self.shift();
+                Err(ParserError::UnexpectedToken(
+                    token.line,
+                    token.col,
+                    token.sym.to_string(),
+                ))
+            }
         }
     }
 
     fn parse_source(&mut self) -> ParseResult<Source<Raw>> {
-        expect_keyword(self.shift(), "from")?;
+        expect_keyword(&self.shift(), "from")?;
 
-        let token = self.shift();
-        let binding = if let Sym::Id(name) = token.sym {
-            let name = self.arena.strings.alloc_no_case(name);
-
-            Binding {
-                name,
-                pos: token.into(),
-            }
-        } else {
-            return Err(ParserError::ExpectedIdent(
-                token.line,
-                token.col,
-                token.sym.to_string(),
-            ));
+        let (token, name) = self.parse_restricted_ident()?;
+        let binding = Binding {
+            name: self.arena.strings.alloc_no_case(name),
+            pos: (&token).into(),
         };
 
-        expect_keyword(self.shift(), "in")?;
+        expect_keyword(&self.shift(), "in")?;
         let kind = self.parse_source_kind()?;
 
         Ok(Source { binding, kind })
     }
 
     fn parse_where_clause(&mut self) -> ParseResult<ExprRef> {
-        expect_keyword(self.shift(), "where")?;
-        self.parse_expr()
+        expect_keyword(&self.shift(), "where")?;
+        self.parse_subexpr()
     }
 
     fn parse_group_by(&mut self) -> ParseResult<GroupBy> {
-        expect_keyword(self.shift(), "group")?;
-        expect_keyword(self.shift(), "by")?;
+        expect_keyword(&self.shift(), "group")?;
+        expect_keyword(&self.shift(), "by")?;
 
-        let expr = self.parse_expr()?;
-
-        let predicate = if let Sym::Id(name) = self.peek().sym
-            && name.eq_ignore_ascii_case("having")
-        {
-            self.shift();
-
-            Some(self.parse_expr()?)
+        let expr = self.parse_subexpr()?;
+        let predicate = if self.eat_keyword("having") {
+            Some(self.parse_subexpr()?)
         } else {
             None
         };
@@ -148,68 +288,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_order_by(&mut self) -> ParseResult<OrderBy> {
-        expect_keyword(self.shift(), "order")?;
-        expect_keyword(self.shift(), "by")?;
+        expect_keyword(&self.shift(), "order")?;
+        expect_keyword(&self.shift(), "by")?;
 
-        let expr = self.parse_expr()?;
-        let token = self.peek();
+        let expr = self.parse_subexpr()?;
+        let order = if self.eat_keyword("asc") {
+            Order::Asc
+        } else if self.eat_keyword("desc") {
+            Order::Desc
+        } else {
+            Order::Asc
+        };
 
-        if let Sym::Id(name) = token.sym {
-            let order = if name.eq_ignore_ascii_case("asc") {
-                self.shift();
-                Order::Asc
-            } else if name.eq_ignore_ascii_case("desc") {
-                self.shift();
-                Order::Desc
-            } else {
-                Order::Asc
-            };
-
-            return Ok(OrderBy { expr, order });
-        }
-
-        Err(ParserError::UnexpectedToken(
-            token.line,
-            token.col,
-            token.sym.to_string(),
-        ))
+        Ok(OrderBy { expr, order })
     }
 
-    fn parse_limit(&mut self) -> ParseResult<Limit> {
-        let token = self.shift();
-        let limit = expect_keyword(token, "top")
-            .map(|_| "top")
-            .or_else(|_| expect_keyword(token, "skip").map(|_| "skip"))
-            .map_err(|_| {
-                ParserError::UnexpectedToken(token.line, token.col, token.sym.to_string())
-            })?;
-
-        let token = self.shift();
-        if let Sym::Number(value) = token.sym
-            && value.fract() == 0.0
-        {
-            return match limit {
-                "top" => Ok(Limit::Top(value as u64)),
-                "skip" => Ok(Limit::Skip(value as u64)),
-                _ => unreachable!(),
-            };
-        }
-
-        Err(ParserError::UnexpectedToken(
-            token.line,
-            token.col,
-            token.sym.to_string(),
-        ))
-    }
-
-    /// Parses a single expression from the token stream.
-    ///
-    /// This method can be used to parse individual expressions rather than complete queries.
-    /// It's useful for testing or for parsing expression fragments.
-    ///
-    /// # Returns
-    ///
-    /// Returns the parsed expression, or a parse error if the tokens don't form a valid expression.
+    /// Parses a complete standalone expression from the token stream, requiring `EOF` afterward.
     ///
     /// # Example
     ///
@@ -220,16 +314,46 @@ impl<'a> Parser<'a> {
     /// let tokens = session.tokenize("NOW()").unwrap();
     /// ```
     pub fn parse_expr(&mut self) -> ParseResult<ExprRef> {
+        let expr = self.parse_subexpr()?;
+        let trailing = self.peek();
+        if !matches!(trailing.sym, Sym::Eof) {
+            return Err(ParserError::UnexpectedToken(
+                trailing.line,
+                trailing.col,
+                trailing.sym.to_string(),
+            ));
+        }
+        Ok(expr)
+    }
+
+    fn parse_subexpr(&mut self) -> ParseResult<ExprRef> {
         let token = self.peek();
 
-        match token.sym {
+        match &token.sym {
             Sym::Eof => Err(ParserError::UnexpectedEof),
 
-            Sym::Id(_)
-            | Sym::String(_)
-            | Sym::Number(_)
+            Sym::Id(name)
+                if name.eq_ignore_ascii_case("true")
+                    || name.eq_ignore_ascii_case("false")
+                    || name.eq_ignore_ascii_case("null")
+                    || !is_reserved_keyword(name) =>
+            {
+                self.parse_binary(0)
+            }
+
+            Sym::Keyword(name)
+                if name.eq_ignore_ascii_case("true")
+                    || name.eq_ignore_ascii_case("false")
+                    || name.eq_ignore_ascii_case("null") =>
+            {
+                self.parse_binary(0)
+            }
+
+            Sym::String(_)
+            | Sym::Int(_)
+            | Sym::Float(_)
             | Sym::Symbol(Symbol::OpenParen | Symbol::OpenBracket | Symbol::OpenBrace)
-            | Sym::Operator(Operator::Add | Operator::Sub | Operator::Not) => self.parse_binary(0),
+            | Sym::Operator(Operator::Sub | Operator::Not) => self.parse_binary(0),
 
             _ => Err(ParserError::UnexpectedToken(
                 token.line,
@@ -239,188 +363,274 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_primary(&mut self) -> ParseResult<ExprRef> {
+    fn parse_prefix(&mut self) -> ParseResult<ExprRef> {
+        if let Sym::Operator(op) = self.peek().sym
+            && matches!(op, Operator::Sub | Operator::Not)
+        {
+            let token = self.shift();
+            let attrs = (&token).into();
+
+            if matches!(op, Operator::Sub)
+                && matches!(self.peek().sym, Sym::Int(i64::MIN))
+                && !matches!(
+                    self.peek_next().sym,
+                    Sym::Symbol(Symbol::Dot | Symbol::OpenBracket)
+                )
+            {
+                self.shift();
+                return self.alloc_expr(attrs, Value::Int(i64::MIN), (token.line, token.col));
+            }
+
+            let operand = self.parse_binary(PREFIX_BINDING_POWER)?;
+            return self.alloc_expr(
+                attrs,
+                Value::Unary(Unary {
+                    operator: op,
+                    expr: operand,
+                }),
+                (token.line, token.col),
+            );
+        }
+
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> ParseResult<ExprRef> {
+        let mut expr = self.parse_atom()?;
+        let base_attrs = self.arena.exprs.get(expr).attrs;
+
+        loop {
+            match self.peek().sym {
+                Sym::Symbol(Symbol::Dot) => {
+                    let tok = self.peek();
+                    let err_pos = (tok.line, tok.col);
+                    if self.query_depth + self.expr_height(expr) + 1 > MAX_AST_DEPTH {
+                        return Err(ParserError::RecursionLimitExceeded(err_pos.0, err_pos.1));
+                    }
+                    self.shift();
+                    let field = self.parse_unrestricted_ident()?;
+                    expr = self.alloc_expr(
+                        base_attrs,
+                        Value::Access(Access {
+                            target: expr,
+                            field,
+                        }),
+                        err_pos,
+                    )?;
+                }
+                Sym::Symbol(Symbol::OpenBracket) => {
+                    let tok = self.peek();
+                    let err_pos = (tok.line, tok.col);
+                    if self.query_depth + self.expr_height(expr) + 1 > MAX_AST_DEPTH {
+                        return Err(ParserError::RecursionLimitExceeded(err_pos.0, err_pos.1));
+                    }
+                    self.shift();
+                    let index = self.parse_subexpr()?;
+                    expect_symbol(&self.shift(), Symbol::CloseBracket)?;
+                    expr = self.alloc_expr(
+                        base_attrs,
+                        Value::Index(Index {
+                            target: expr,
+                            index,
+                        }),
+                        err_pos,
+                    )?;
+                }
+                _ => break,
+            }
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_atom(&mut self) -> ParseResult<ExprRef> {
         let token = self.shift();
+        let attrs: Attrs = (&token).into();
 
         let value = match token.sym {
+            Sym::Keyword(name) if name.eq_ignore_ascii_case("true") => Value::Bool(true),
+            Sym::Keyword(name) if name.eq_ignore_ascii_case("false") => Value::Bool(false),
+            Sym::Keyword(name) if name.eq_ignore_ascii_case("null") => Value::Null,
+
             Sym::Id(name) => {
                 if name.eq_ignore_ascii_case("true") {
                     Value::Bool(true)
                 } else if name.eq_ignore_ascii_case("false") {
                     Value::Bool(false)
+                } else if name.eq_ignore_ascii_case("null") {
+                    Value::Null
+                } else if is_reserved_keyword(name) {
+                    return Err(ParserError::UnexpectedToken(
+                        token.line,
+                        token.col,
+                        Sym::Id(name).to_string(),
+                    ));
                 } else if matches!(self.peek().sym, Sym::Symbol(Symbol::OpenParen)) {
                     self.shift();
-
-                    let mut args = vec![];
+                    let mut args = Vec::new();
 
                     if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseParen)) {
-                        args.push(self.parse_expr()?);
+                        args.push(self.parse_subexpr()?);
 
                         while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
                             self.shift();
-                            args.push(self.parse_expr()?);
+                            args.push(self.parse_subexpr()?);
                         }
                     }
 
-                    expect_symbol(self.shift(), Symbol::CloseParen)?;
+                    expect_symbol(&self.shift(), Symbol::CloseParen)?;
                     let args = self.arena.exprs.alloc_vec(args);
 
                     Value::App(App {
                         func: self.arena.strings.alloc_no_case(name),
                         args,
                     })
-                } else if matches!(self.peek().sym, Sym::Symbol(Symbol::Dot)) {
-                    self.shift();
-                    let attrs = token.into();
-                    let name = self.arena.strings.alloc_no_case(name);
-                    let mut access = Access {
-                        target: self.arena.exprs.alloc(attrs, Value::Id(name)),
-                        field: self.parse_ident()?,
-                    };
-
-                    while matches!(self.peek().sym, Sym::Symbol(Symbol::Dot)) {
-                        self.shift();
-                        access = Access {
-                            target: self.arena.exprs.alloc(attrs, Value::Access(access)),
-                            field: self.parse_ident()?,
-                        };
-                    }
-
-                    Value::Access(access)
                 } else {
                     Value::Id(self.arena.strings.alloc_no_case(name))
                 }
             }
 
-            Sym::String(s) => Value::String(self.arena.strings.alloc(s)),
-            Sym::Number(n) => Value::Number(n.into()),
+            Sym::String(s) => Value::String(self.arena.strings.alloc(s.as_ref())),
+            Sym::Int(n) => Value::Int(n),
+            Sym::Float(n) => Value::Float(OrderedFloat(n)),
 
             Sym::Symbol(Symbol::OpenParen) => {
-                let expr = self.parse_expr()?;
-                expect_symbol(self.shift(), Symbol::CloseParen)?;
-
+                let expr = self.parse_subexpr()?;
+                expect_symbol(&self.shift(), Symbol::CloseParen)?;
                 Value::Group(expr)
             }
 
             Sym::Symbol(Symbol::OpenBracket) => {
-                let mut elems = vec![];
+                let mut elems = Vec::new();
 
                 if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseBracket)) {
-                    elems.push(self.parse_expr()?);
+                    elems.push(self.parse_subexpr()?);
 
                     while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
                         self.shift();
-                        elems.push(self.parse_expr()?);
+                        elems.push(self.parse_subexpr()?);
                     }
                 }
 
-                expect_symbol(self.shift(), Symbol::CloseBracket)?;
-
+                expect_symbol(&self.shift(), Symbol::CloseBracket)?;
                 Value::Array(self.arena.exprs.alloc_vec(elems))
             }
 
             Sym::Symbol(Symbol::OpenBrace) => {
-                let mut fields = vec![];
+                let mut fields = Vec::new();
 
                 if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseBrace)) {
-                    let attrs: Attrs = self.peek().into();
-                    let name = self.parse_ident()?;
-                    expect_symbol(self.shift(), Symbol::Colon)?;
-                    let value = self.parse_expr()?;
-
-                    fields.push(Field {
-                        attrs,
-                        name,
-                        expr: value,
-                    });
+                    fields.push(self.parse_record_field()?);
 
                     while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
                         self.shift();
-
-                        let attrs: Attrs = self.peek().into();
-                        let name = self.parse_ident()?;
-                        expect_symbol(self.shift(), Symbol::Colon)?;
-                        let value = self.parse_expr()?;
-
-                        fields.push(Field {
-                            attrs,
-                            name,
-                            expr: value,
-                        });
+                        fields.push(self.parse_record_field()?);
                     }
                 }
 
-                expect_symbol(self.shift(), Symbol::CloseBrace)?;
-
+                expect_symbol(&self.shift(), Symbol::CloseBrace)?;
                 Value::Record(self.arena.exprs.alloc_rec(fields))
             }
 
-            Sym::Operator(op) if matches!(op, Operator::Add | Operator::Sub | Operator::Not) => {
-                Value::Unary(Unary {
-                    operator: op,
-                    expr: self.parse_expr()?,
-                })
-            }
+            Sym::Eof => return Err(ParserError::UnexpectedEof),
 
-            _ => {
+            other => {
                 return Err(ParserError::UnexpectedToken(
                     token.line,
                     token.col,
-                    token.sym.to_string(),
+                    other.to_string(),
                 ));
             }
         };
 
-        let attrs = token.into();
+        self.alloc_expr(attrs, value, (token.line, token.col))
+    }
 
-        Ok(self.arena.exprs.alloc(attrs, value))
+    fn parse_record_field(&mut self) -> ParseResult<Field> {
+        let attrs: Attrs = self.peek().into();
+        let name = self.parse_unrestricted_ident()?;
+        expect_symbol(&self.shift(), Symbol::Colon)?;
+        let expr = self.parse_subexpr()?;
+
+        Ok(Field { attrs, name, expr })
     }
 
     fn parse_binary(&mut self, min_bind: u64) -> ParseResult<ExprRef> {
-        let mut lhs = self.parse_primary()?;
+        self.enter_recursion()?;
+        let res = self.parse_binary_inner(min_bind);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_binary_inner(&mut self, min_bind: u64) -> ParseResult<ExprRef> {
+        let mut lhs = self.parse_prefix()?;
         let lhs_attrs = self.arena.exprs.get(lhs).attrs;
 
-        loop {
-            let token = self.peek();
-            let operator = if let Sym::Operator(op) = token.sym {
-                op
-            } else {
+        while let Sym::Operator(operator) = self.peek().sym {
+            let Some((lhs_bind, rhs_bind)) = binding_pow(operator) else {
                 break;
             };
-
-            let (lhs_bind, rhs_bind) = binding_pow(operator);
 
             if lhs_bind < min_bind {
                 break;
             }
 
-            self.shift();
-            let rhs = self.parse_binary(rhs_bind)?;
-            let node = self.arena.exprs.get(rhs);
-
-            if matches!(operator, Operator::As) && !matches!(node.value, Value::Id(_)) {
-                return Err(ParserError::ExpectedType(
-                    node.attrs.pos.line,
-                    node.attrs.pos.col,
-                ));
+            let op_tok = self.peek();
+            let err_pos = (op_tok.line, op_tok.col);
+            if self.query_depth + self.expr_height(lhs) + 1 > MAX_AST_DEPTH {
+                return Err(ParserError::RecursionLimitExceeded(err_pos.0, err_pos.1));
             }
 
-            lhs = self
-                .arena
-                .exprs
-                .alloc(lhs_attrs, Value::Binary(Binary { lhs, operator, rhs }));
+            self.shift();
+
+            let rhs = if matches!(operator, Operator::As) {
+                let next = self.peek();
+                match &next.sym {
+                    Sym::Eof => return Err(ParserError::UnexpectedEof),
+                    Sym::Id(name)
+                        if !is_reserved_keyword(name)
+                            && !matches!(
+                                self.peek_next().sym,
+                                Sym::Symbol(Symbol::Dot | Symbol::OpenBracket | Symbol::OpenParen)
+                            ) =>
+                    {
+                        let name = *name;
+                        let tok = self.shift();
+                        let id = self.arena.strings.alloc_no_case(name);
+                        self.alloc_expr((&tok).into(), Value::Id(id), (tok.line, tok.col))?
+                    }
+                    _ => {
+                        return Err(ParserError::ExpectedType(next.line, next.col));
+                    }
+                }
+            } else {
+                self.parse_binary(rhs_bind)?
+            };
+
+            lhs = self.alloc_expr(
+                lhs_attrs,
+                Value::Binary(Binary { lhs, operator, rhs }),
+                err_pos,
+            )?;
         }
 
         Ok(lhs)
     }
 
     fn parse_query(&mut self) -> ParseResult<Query<Raw>> {
-        let mut sources = vec![];
+        self.enter_recursion()?;
+        self.query_depth += 1;
+        let res = self.parse_query_inner();
+        self.query_depth -= 1;
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_query_inner(&mut self) -> ParseResult<Query<Raw>> {
+        let mut sources = Vec::new();
         let pos = self.peek().into();
 
-        while let Sym::Id(name) = self.peek().sym
-            && name.eq_ignore_ascii_case("from")
-        {
+        while self.peek_keyword("from") {
             sources.push(self.parse_source()?);
         }
 
@@ -429,51 +639,41 @@ impl<'a> Parser<'a> {
             return Err(ParserError::MissingFromStatement(token.line, token.col));
         }
 
-        let predicate = if let Sym::Id(name) = self.peek().sym
-            && name.eq_ignore_ascii_case("where")
-        {
+        let predicate = if self.peek_keyword("where") {
             Some(self.parse_where_clause()?)
         } else {
             None
         };
 
-        let group_by = if let Sym::Id(name) = self.peek().sym
-            && name.eq_ignore_ascii_case("group")
-        {
-            Some(self.parse_group_by()?)
+        let mut group_by = None;
+        let mut order_by = None;
+        loop {
+            if group_by.is_none() && self.peek_keyword("group") {
+                group_by = Some(self.parse_group_by()?);
+            } else if order_by.is_none() && self.peek_keyword("order") {
+                order_by = Some(self.parse_order_by()?);
+            } else {
+                break;
+            }
+        }
+
+        let skip = if self.eat_keyword("skip") {
+            Some(self.parse_subexpr()?)
         } else {
             None
         };
 
-        let order_by = if let Sym::Id(name) = self.peek().sym
-            && name.eq_ignore_ascii_case("order")
-        {
-            Some(self.parse_order_by()?)
+        let top = if self.eat_keyword("top") {
+            Some(self.parse_subexpr()?)
         } else {
             None
         };
 
-        let limit = if let Sym::Id(name) = self.peek().sym
-            && (name.eq_ignore_ascii_case("skip") || name.eq_ignore_ascii_case("top"))
-        {
-            Some(self.parse_limit()?)
-        } else {
-            None
-        };
+        expect_keyword(&self.shift(), "project")?;
+        expect_keyword(&self.shift(), "into")?;
 
-        expect_keyword(self.shift(), "project")?;
-        expect_keyword(self.shift(), "into")?;
-
-        let distinct = if let Sym::Id(name) = self.peek().sym
-            && name.eq_ignore_ascii_case("distinct")
-        {
-            self.shift();
-            true
-        } else {
-            false
-        };
-
-        let projection = self.parse_expr()?;
+        let distinct = self.eat_keyword("distinct");
+        let projection = self.parse_subexpr()?;
 
         Ok(Query {
             attrs: Attrs::new(pos),
@@ -481,7 +681,8 @@ impl<'a> Parser<'a> {
             predicate,
             group_by,
             order_by,
-            limit,
+            skip,
+            top,
             projection,
             distinct,
             meta: Raw,
@@ -489,22 +690,28 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn expect_keyword(token: Token, keyword: &'static str) -> ParseResult<()> {
-    if let Sym::Id(id) = token.sym
-        && id.eq_ignore_ascii_case(keyword)
-    {
-        return Ok(());
-    }
-
-    Err(ParserError::ExpectedKeyword(
-        token.line,
-        token.col,
-        keyword,
-        token.sym.to_string(),
-    ))
+fn is_reserved_keyword(name: &str) -> bool {
+    [
+        "asc", "by", "desc", "distinct", "false", "from", "group", "having", "in", "into", "null",
+        "order", "project", "skip", "top", "true", "where",
+    ]
+    .iter()
+    .any(|kw| name.eq_ignore_ascii_case(kw))
 }
 
-fn expect_symbol(token: Token, expect: Symbol) -> ParseResult<()> {
+fn expect_keyword(token: &Token<'_>, keyword: &'static str) -> ParseResult<()> {
+    match &token.sym {
+        Sym::Id(id) | Sym::Keyword(id) if id.eq_ignore_ascii_case(keyword) => Ok(()),
+        _ => Err(ParserError::ExpectedKeyword(
+            token.line,
+            token.col,
+            keyword,
+            token.sym.to_string(),
+        )),
+    }
+}
+
+fn expect_symbol(token: &Token<'_>, expect: Symbol) -> ParseResult<()> {
     if let Sym::Symbol(sym) = token.sym
         && sym == expect
     {
@@ -519,57 +726,36 @@ fn expect_symbol(token: Token, expect: Symbol) -> ParseResult<()> {
     ))
 }
 
-// Pratt parser operator binding power (precedence)
-fn binding_pow(op: Operator) -> (u64, u64) {
+// Pratt parser binary operator binding power matching EventQL.g4 precedence.
+// Unary prefix operators (`-`, `NOT`) use `PREFIX_BINDING_POWER` (60),
+// and postfix operators (`.`, `[]`) bind tightest inside `parse_postfix`.
+fn binding_pow(op: Operator) -> Option<(u64, u64)> {
     match op {
-        Operator::Add | Operator::Sub => (20, 21),
-        Operator::Mul | Operator::Div => (30, 31),
-        Operator::Contains => (40, 39),
-        Operator::As => (50, 49),
-        Operator::Eq
-        | Operator::Neq
-        | Operator::Gt
-        | Operator::Lt
-        | Operator::Gte
-        | Operator::Lte => (10, 11),
-        Operator::And | Operator::Or | Operator::Xor | Operator::Not => (1, 2),
+        Operator::Mul | Operator::Div | Operator::Mod => Some((50, 51)),
+        Operator::Add | Operator::Sub => Some((40, 41)),
+        Operator::As => Some((30, 31)),
+        Operator::Lt | Operator::Lte | Operator::Gt | Operator::Gte => Some((20, 21)),
+        Operator::Eq | Operator::Neq | Operator::Contains => Some((15, 16)),
+        Operator::And => Some((10, 11)),
+        Operator::Xor => Some((6, 7)),
+        Operator::Or => Some((2, 3)),
+        Operator::Not => None,
     }
 }
 
-/// Parse a sequence of tokens into a Query AST.
-///
-/// This function performs syntactic analysis on the token stream, constructing
-/// an abstract syntax tree that represents the structure of the EventQL query.
-///
-/// # Grammar
-///
-/// The parser recognizes the following EventQL grammar:
-///
-/// ```text
-/// Query     := FROM+ WHERE? GROUP_BY? ORDER_BY? LIMIT? PROJECT
-/// FROM      := "FROM" Id "IN" SourceKind
-/// SourceKind := Id | String | "(" Query ")"
-/// WHERE     := "WHERE" Expr
-/// GROUP_BY  := "GROUP" "BY" Expr
-/// ORDER_BY  := "ORDER" "BY" Expr ("ASC" | "DESC")
-/// LIMIT     := ("TOP" | "SKIP") Number
-/// PROJECT   := "PROJECT" "INTO" Expr
-/// Expr      := Binary | Unary | Primary
-/// Primary   := Number | String | Bool | Id | Array | Record | Access | App | "(" Expr ")"
-/// ```
-///
-/// # Expression Precedence
-///
-/// The parser uses a Pratt parser for expressions with the following precedence
-/// (from highest to lowest):
-///
-/// 1. Unary operators (`+`, `-`, `NOT`)
-/// 2. Multiplicative (`*`, `/`)
-/// 3. Additive (`+`, `-`)
-/// 4. Comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`)
-/// 5. Logical (`AND`, `OR`, `XOR`)
+/// Parse a complete sequence of tokens into a [`Query`] AST, requiring `EOF` after the query.
 pub(crate) fn parse<'a>(arena: &'a mut Arena, input: &'a [Token<'a>]) -> ParseResult<Query<Raw>> {
     let mut parser = Parser::new(arena, input);
+    let query = parser.parse_query()?;
 
-    parser.parse_query()
+    let trailing = parser.peek();
+    if !matches!(trailing.sym, Sym::Eof) {
+        return Err(ParserError::UnexpectedToken(
+            trailing.line,
+            trailing.col,
+            trailing.sym.to_string(),
+        ));
+    }
+
+    Ok(query)
 }

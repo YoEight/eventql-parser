@@ -7,10 +7,10 @@
 //! # Core Types
 //!
 //! - [`Query`] - The root of the AST, representing a complete query
-//! - [`Expr`] - Expressions with position and type information
+//! - [`Expr`](crate::arena::Expr) - Expressions with position and value information
 //! - [`Value`] - The various kinds of expression values (literals, operators, etc.)
 //! - [`Source`] - Data sources in FROM clauses
-//!
+
 use crate::token::{Operator, Token};
 use ordered_float::OrderedFloat;
 use serde::Serialize;
@@ -38,6 +38,15 @@ pub struct Pos {
     pub col: u32,
 }
 
+impl From<&Token<'_>> for Pos {
+    fn from(value: &Token<'_>) -> Self {
+        Self {
+            line: value.line,
+            col: value.col,
+        }
+    }
+}
+
 impl From<Token<'_>> for Pos {
     fn from(value: Token<'_>) -> Self {
         Self {
@@ -50,7 +59,7 @@ impl From<Token<'_>> for Pos {
 /// Attributes attached to each expression node.
 ///
 /// These attributes provide metadata about an expression, including its
-/// position in the source code, scope information, and type information.
+/// position in the source code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Attrs {
     /// Source position of this expression
@@ -58,9 +67,15 @@ pub struct Attrs {
 }
 
 impl Attrs {
-    /// Create new attributes with unspecified type.
+    /// Create new attributes with the given source position.
     pub fn new(pos: Pos) -> Self {
         Self { pos }
+    }
+}
+
+impl<'a> From<&Token<'a>> for Attrs {
+    fn from(value: &Token<'a>) -> Self {
+        Self { pos: value.into() }
     }
 }
 
@@ -70,30 +85,42 @@ impl<'a> From<Token<'a>> for Attrs {
     }
 }
 
-/// A reference to a string stored in the [`StringArena`](crate::arena::StringArena).
+/// A generation-checked reference to a string stored in the [`Arena`](crate::arena::Arena).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-pub struct StrRef(pub(crate) usize);
+pub struct StrRef {
+    pub(crate) idx: usize,
+    pub(crate) generation: u32,
+}
 
-/// A reference to a vector of expressions stored in the [`ExprArena`](crate::arena::ExprArena).
+/// A generation-checked reference to a vector of expressions stored in the [`Arena`](crate::arena::Arena).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-pub struct VecRef(pub(crate) usize);
+pub struct VecRef {
+    pub(crate) idx: usize,
+    pub(crate) generation: u32,
+}
 
-/// A reference to a vector of record fields stored in the [`ExprArena`](crate::arena::ExprArena).
+/// A generation-checked reference to a vector of record fields stored in the [`Arena`](crate::arena::Arena).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-pub struct RecRef(pub(crate) usize);
+pub struct RecRef {
+    pub(crate) idx: usize,
+    pub(crate) generation: u32,
+}
 
-/// Internal pointer to an expression in the arena.
+/// Internal generation-checked pointer to an expression in the arena.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize)]
-pub struct ExprPtr(pub(crate) usize);
+pub struct ExprPtr {
+    pub(crate) idx: usize,
+    pub(crate) generation: u32,
+}
 
-/// Internal hash key for an expression to provide structural equality.
+/// Internal hash key for an expression to provide fast hashing.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 pub struct ExprKey(pub(crate) u64);
 
-/// A reference to an expression stored in an [`ExprArena`](crate::arena::ExprArena).
+/// A reference to an expression stored in an [`Arena`](crate::arena::Arena).
 ///
-/// This is a lightweight handle that combines a hash key for fast comparison
-/// and a pointer for fast lookup.
+/// This is a lightweight handle that combines a hash key for fast hashing
+/// and a generation-checked pointer for fast lookup.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 pub struct ExprRef {
     pub(crate) key: ExprKey,
@@ -110,11 +137,6 @@ impl Hash for ExprRef {
 ///
 /// Represents accessing a field of a record or object using dot notation.
 /// Can be chained for nested field access.
-///
-/// # Examples
-///
-/// In the query `WHERE e.data.user.id == 1`, the expression `e.data.user.id`
-/// is parsed as nested `Access` nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Access {
     /// The target expression being accessed
@@ -123,13 +145,20 @@ pub struct Access {
     pub field: StrRef,
 }
 
+/// Array indexing expression (e.g., `e.data.items[0]`).
+///
+/// Represents accessing an element of an array by numeric index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct Index {
+    /// The target array expression being indexed
+    pub target: ExprRef,
+    /// The numeric index expression
+    pub index: ExprRef,
+}
+
 /// Function application (e.g., `sum(e.price)`, `count()`).
 ///
 /// Represents a function call with zero or more arguments.
-///
-/// # Examples
-///
-/// In the query `WHERE count(e.items) > 5`, the `count(e.items)` is an `App` node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct App {
     /// Name of the function being called
@@ -154,12 +183,7 @@ pub struct Field {
 /// Binary operation (e.g., `a + b`, `x == y`, `p AND q`).
 ///
 /// Represents operations that take two operands, including arithmetic,
-/// comparison, and logical operators.
-///
-/// # Examples
-///
-/// In `WHERE e.price > 100 AND e.active == true`, there are multiple
-/// binary operations: `>`, `==`, and `AND`.
+/// comparison, type conversion, and logical operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Binary {
     /// Left-hand side operand
@@ -173,10 +197,6 @@ pub struct Binary {
 /// Unary operation (e.g., `-x`, `NOT active`).
 ///
 /// Represents operations that take a single operand.
-///
-/// # Examples
-///
-/// In `WHERE NOT e.deleted`, the `NOT e.deleted` is a unary operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Unary {
     /// The operator (Add for +, Sub for -, Not for NOT)
@@ -191,12 +211,16 @@ pub struct Unary {
 /// in an EventQL query, from simple literals to complex operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Value {
-    /// Numeric literal (e.g., `42`, `3.14`)
-    Number(OrderedFloat<f64>),
-    /// String literal (e.g., `"hello"`)
+    /// 64-bit signed integer literal (e.g., `42`)
+    Int(i64),
+    /// 64-bit floating-point literal (e.g., `3.14`)
+    Float(OrderedFloat<f64>),
+    /// String literal (e.g., `"hello"`, `'world'`)
     String(StrRef),
     /// Boolean literal (`true` or `false`)
     Bool(bool),
+    /// Null literal (`NULL`)
+    Null,
     /// Identifier (e.g., variable name `e`, `x`)
     Id(StrRef),
     /// Array literal (e.g., `[1, 2, 3]`)
@@ -205,6 +229,8 @@ pub enum Value {
     Record(RecRef),
     /// Field access (e.g., `e.data.price`)
     Access(Access),
+    /// Array index access (e.g., `e.data.items[0]`)
+    Index(Index),
     /// Function application (e.g., `sum(e.price)`)
     App(App),
     /// Binary operation (e.g., `a + b`, `x == y`)
@@ -218,7 +244,7 @@ pub enum Value {
 /// A source binding. A name attached to a source of events.
 ///
 /// # Examples
-/// in `FROM e IN events`, `e` is the binding.
+/// In `FROM e IN events`, `e` is the binding.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Binding {
     /// Name attached to a source of events
@@ -231,12 +257,6 @@ pub struct Binding {
 ///
 /// Sources specify where data comes from in a query. Each source has a binding
 /// (the variable name) and a kind (what it binds to).
-///
-/// # Examples
-///
-/// In `FROM e IN events`, the source has:
-/// - `binding`: `"e"`
-/// - `kind`: `SourceKind::Name("events")`
 #[derive(Debug, Clone, Serialize)]
 pub struct Source<A> {
     /// Variable name bound to this source
@@ -250,7 +270,7 @@ pub struct Source<A> {
 /// EventQL supports three types of sources:
 /// - Named sources (e.g., `FROM e IN events`)
 /// - Subject patterns (e.g., `FROM e IN "users/john"`)
-/// - Subqueries (e.g., `FROM e IN (SELECT ...)`)
+/// - Subqueries (e.g., `FROM e IN (FROM x IN events PROJECT INTO x)`)
 #[derive(Debug, Clone, Serialize)]
 pub enum SourceKind<A> {
     /// Named source (identifier)
@@ -264,12 +284,6 @@ pub enum SourceKind<A> {
 /// ORDER BY clause specification.
 ///
 /// Defines how query results should be sorted.
-///
-/// # Examples
-///
-/// In `ORDER BY e.timestamp DESC`, this would be represented as:
-/// - `expr`: expression for `e.timestamp`
-/// - `order`: `Order::Desc`
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct OrderBy {
     /// Expression to sort by
@@ -289,14 +303,9 @@ pub enum Order {
     Desc,
 }
 
-/// GROUP BY clause specification
+/// GROUP BY clause specification.
 ///
-/// Defines how query results should be order by.
-/// # Examples
-///
-/// In `GROUP BY e.age HAVING age > 123`, this would be represented as:
-/// - `expr`: expression for `e.age`
-/// - `predicate`: `age > 123`
+/// Defines how query results should be grouped and optionally filtered via `HAVING`.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct GroupBy {
     /// Expression to group by
@@ -306,27 +315,10 @@ pub struct GroupBy {
     pub predicate: Option<ExprRef>,
 }
 
-/// Result set limit specification.
+/// Represents the state of a query that only has a valid syntax.
 ///
-/// EventQL supports two types of limits:
-/// - `TOP n` - Take the first n results
-/// - `SKIP n` - Skip the first n results
-///
-/// # Examples
-///
-/// - `TOP 10` limits to first 10 results
-/// - `SKIP 20` skips first 20 results
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum Limit {
-    /// Skip the first n results
-    Skip(u64),
-    /// Take only the first n results
-    Top(u64),
-}
-
-/// Represents the state of a query that only has a valid syntax. There are no guarantee that all
-/// the variables exists or that the query is sound. For example, if the user is asking for an event
-/// that has field that should be a string or a number at the same time.
+/// There is no guarantee yet that all referenced variables exist or that the
+/// query is well-typed until static analysis runs.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Raw;
 
@@ -338,12 +330,13 @@ pub struct Raw;
 /// # Structure
 ///
 /// ```text
-/// FROM <alias> <source>
-/// [FROM <alias> <source>] ...
+/// FROM <alias> IN <source>
+/// [FROM <alias> IN <source>] ...
 /// [WHERE <condition>]
-/// [GROUP BY <field> [HAVING <condition>]]
-/// [ORDER BY <field> ASC|DESC]
-/// [TOP|SKIP <n>]
+/// [ORDER BY <expr> [ASC|DESC]]
+/// [GROUP BY <expr> [HAVING <condition>]]
+/// [SKIP <expr>]
+/// [TOP <expr>]
 /// PROJECT INTO [DISTINCT] <projection>
 /// ```
 ///
@@ -355,16 +348,18 @@ pub struct Raw;
 /// let mut session = Session::builder().use_stdlib().build();
 /// let query = session.parse(
 ///     "FROM e IN events \
-///      WHERE e.price > 100 \
-///      ORDER BY e.timestamp DESC \
+///      WHERE e.data.price > 100 \
+///      ORDER BY e.time DESC \
+///      SKIP 20 \
 ///      TOP 10 \
-///      PROJECT INTO {id: e.id, price: e.price}"
+///      PROJECT INTO {id: e.id, price: e.data.price}"
 /// ).unwrap();
 ///
 /// assert_eq!(query.sources.len(), 1);
 /// assert!(query.predicate.is_some());
 /// assert!(query.order_by.is_some());
-/// assert!(query.limit.is_some());
+/// assert!(query.skip.is_some());
+/// assert!(query.top.is_some());
 /// ```
 #[derive(Debug, Clone, Serialize)]
 pub struct Query<A> {
@@ -378,20 +373,17 @@ pub struct Query<A> {
     pub group_by: Option<GroupBy>,
     /// Optional ORDER BY clause
     pub order_by: Option<OrderBy>,
-    /// Optional LIMIT clause (TOP or SKIP)
-    pub limit: Option<Limit>,
+    /// Optional SKIP clause expression
+    pub skip: Option<ExprRef>,
+    /// Optional TOP clause expression
+    pub top: Option<ExprRef>,
     /// PROJECT INTO clause expression (required)
     pub projection: ExprRef,
     /// Remove duplicate rows from the query's results
     pub distinct: bool,
-    /// Type-level metadata about the query's analysis state.
-    ///
-    /// This field uses a generic type parameter to track whether the query
-    /// is in a raw (unparsed/untyped) state or has been statically analyzed:
+    /// Type-level metadata about the query's analysis state:
     /// - `Query<Raw>`: Query parsed but not yet type-checked
     /// - `Query<Typed>`: Query that has passed static analysis with validated
     ///   types and variable scopes
-    ///
-    /// This provides compile-time guarantees about the query's type safety.
     pub meta: A,
 }

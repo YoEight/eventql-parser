@@ -1,6 +1,7 @@
 ---
 source: src/tests/parser.rs
-expression: "parse(&mut arena, tokens.as_slice()).map(|q| q.view(&arena))"
+assertion_line: 71
+expression: query.map(|q| q.view(&session.arena))
 ---
 Ok:
   attrs:
@@ -52,10 +53,11 @@ Ok:
               line: 2
               col: 22
           value:
-            Number: 20
+            Int: 20
   group_by: ~
   order_by: ~
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:

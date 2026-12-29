@@ -1,8 +1,7 @@
 //! EventQL parser library for parsing event sourcing query language.
 //!
-//! This library provides a complete lexer and parser for EventQL (EQL), a query language
-//! designed for event sourcing systems. It allows you to parse EQL query strings into
-//! an abstract syntax tree (AST) that can be analyzed or executed.
+//! This library provides a complete lexer, parser, and static analyzer for EventQL (EQL),
+//! a query language designed for event sourcing systems.
 pub mod arena;
 mod ast;
 mod error;
@@ -25,9 +24,6 @@ use rustc_hash::FxHashMap;
 pub use typing::Type;
 
 /// Convenience module that re-exports all public types and functions.
-///
-/// This module provides a single import point for all the library's public API,
-/// including AST types, error types, lexer, parser, and token types.
 pub mod prelude {
     pub use super::arena::*;
     pub use super::ast::*;
@@ -49,7 +45,16 @@ pub struct FunArgsBuilder<'a> {
 
 impl<'a> FunArgsBuilder<'a> {
     /// Creates a new `FunArgsBuilder` with the given argument types and required count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `required > args.len()`.
     pub fn new(args: &'a [Type], required: usize) -> Self {
+        assert!(
+            required <= args.len(),
+            "required argument count ({required}) cannot exceed total arguments ({})",
+            args.len()
+        );
         Self { args, required }
     }
 }
@@ -73,9 +78,6 @@ impl<'a, const N: usize> From<&'a [Type; N]> for FunArgsBuilder<'a> {
 }
 
 /// Builder for configuring type information on a [`SessionBuilder`].
-///
-/// Obtained by calling [`SessionBuilder::declare_type`]. Use [`define_record`](EventTypeBuilder::define_record)
-/// to define a record-shaped type. Call [`done`](EventTypeBuilder::done) to return to the [`SessionBuilder`].
 pub struct EventTypeBuilder<'a> {
     parent: &'a mut SessionBuilder,
 }
@@ -95,21 +97,15 @@ impl<'a> EventTypeBuilder<'a> {
     /// Data source names are case-insensitive.
     pub fn data_source(self, data_source: &str, tpe: Type) -> Self {
         let data_source = self.parent.arena.strings.alloc_no_case(data_source);
-
         self.parent.options.data_sources.insert(data_source, tpe);
-
         self
     }
 
-    /// Finalizes type configuration and returns the [`SessionBuilder`].
+    /// Finalizes type configuration.
     pub fn done(self) {}
 }
 
 /// Builder for defining the fields of a record-shaped event type.
-///
-/// Obtained by calling [`EventTypeBuilder::define_record`]. Add fields with [`prop`](EventTypeRecordBuilder::prop)
-/// and finalize with [`as_default_event_type`](EventTypeRecordBuilder::as_default_event_type) or
-/// [`for_data_source`](EventTypeRecordBuilder::for_data_source) to return to the [`EventTypeBuilder`].
 pub struct EventTypeRecordBuilder<'a> {
     inner: EventTypeBuilder<'a>,
     props: FxHashMap<StrRef, Type>,
@@ -133,7 +129,7 @@ impl<'a> EventTypeRecordBuilder<'a> {
         self
     }
 
-    /// Finalizes the event record type and returns the [`SessionBuilder`].
+    /// Finalizes the event record type and sets it as the default event type.
     pub fn as_default_event_type(self) -> EventTypeBuilder<'a> {
         let ptr = self.inner.parent.arena.types.alloc_record(self.props);
         self.inner.parent.set_default_event_type(Type::Record(ptr));
@@ -141,10 +137,6 @@ impl<'a> EventTypeRecordBuilder<'a> {
     }
 
     /// Finalizes the record type and registers it for a specific named data source.
-    ///
-    /// Queries targeting `data_source` will use this record type for type checking.
-    /// Data source names are case-insensitive. Returns the [`EventTypeBuilder`] to allow
-    /// chaining further type declarations.
     pub fn for_data_source(self, data_source: &str) -> EventTypeBuilder<'a> {
         let data_source = self.inner.parent.arena.strings.alloc_no_case(data_source);
         let ptr = self.inner.parent.arena.types.alloc_record(self.props);
@@ -159,17 +151,9 @@ impl<'a> EventTypeRecordBuilder<'a> {
     }
 
     /// Creates a record type and returns it with its registered type reference.
-    ///
-    /// Use the returned [`Type`] where an API expects the record type directly. Use the
-    /// returned [`TypeRef`] when building another type that needs to point at this record,
-    /// such as [`Type::Array`].
-    ///
-    /// The [`TypeRef`] belongs to the current [`SessionBuilder`]'s arena and should only
-    /// be used with types configured through the same builder.
     pub fn build(self) -> (Type, TypeRef) {
         let ptr = self.inner.parent.arena.types.alloc_record(self.props);
         let tpe = Type::Record(ptr);
-
         let type_ref = self.inner.parent.arena.types.register_type(tpe);
 
         (tpe, type_ref)
@@ -179,10 +163,7 @@ impl<'a> EventTypeRecordBuilder<'a> {
 /// A specialized `Result` type for EventQL parser operations.
 pub type Result<A> = std::result::Result<A, error::Error>;
 
-/// `SessionBuilder` is a builder for `Session` objects.
-///
-/// It allows for the configuration of analysis options, such as declaring
-/// functions (both regular and aggregate), and event types before building an `EventQL` parsing session.
+/// `SessionBuilder` is a builder for [`Session`] objects.
 #[derive(Default)]
 pub struct SessionBuilder {
     arena: Arena,
@@ -191,15 +172,6 @@ pub struct SessionBuilder {
 
 impl SessionBuilder {
     /// Declares a new function with the given name, arguments, and return type.
-    ///
-    /// This function adds a new entry to the session's default scope, allowing
-    /// the parser to recognize and type-check calls to this function.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the function.
-    /// * `args` - The arguments the function accepts, which can be converted into `FunArgs`.
-    /// * `result` - The return type of the function.
     pub fn declare_func<'a>(
         &mut self,
         name: &'a str,
@@ -207,6 +179,12 @@ impl SessionBuilder {
         result: Type,
     ) {
         let builder = args.into();
+        assert!(
+            builder.required <= builder.args.len(),
+            "required argument count ({}) cannot exceed total arguments ({})",
+            builder.required,
+            builder.args.len()
+        );
         let name = self.arena.strings.alloc_no_case(name);
         let args = self.arena.types.alloc_args(builder.args);
 
@@ -224,15 +202,6 @@ impl SessionBuilder {
     }
 
     /// Declares a new aggregate function with the given name, arguments, and return type.
-    ///
-    /// Similar to `declare_func`, but marks the function as an aggregate function.
-    /// Aggregate functions have specific rules for where they can be used in an EQL query.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the aggregate function.
-    /// * `args` - The arguments the aggregate function accepts.
-    /// * `result` - The return type of the aggregate function.
     pub fn declare_agg_func<'a>(
         &mut self,
         name: &'a str,
@@ -240,6 +209,12 @@ impl SessionBuilder {
         result: Type,
     ) {
         let builder = args.into();
+        assert!(
+            builder.required <= builder.args.len(),
+            "required argument count ({}) cannot exceed total arguments ({})",
+            builder.required,
+            builder.args.len()
+        );
         let name = self.arena.strings.alloc_no_case(name);
         let args = self.arena.types.alloc_args(builder.args);
 
@@ -256,39 +231,17 @@ impl SessionBuilder {
         );
     }
 
-    /// Conditionally declares the expected type of event records.
-    ///
-    /// This type information is crucial for type-checking event properties
-    /// accessed in EQL queries (e.g., `e.id`, `e.data.value`).
-    /// The declaration only happens if `test` is `true`.
-    ///
-    /// # Arguments
-    ///
-    /// * `test` - A boolean indicating whether to declare the event type.
-    /// * `tpe` - The `Type` representing the structure of event records.
+    /// Sets the default expected type of event records.
     pub fn set_default_event_type(&mut self, tpe: Type) {
         self.options.default_event_type = tpe;
     }
 
-    /// Declares the expected type of event records.
-    ///
-    /// This type information is crucial for type-checking event properties
-    /// accessed in EQL queries (e.g., `e.id`, `e.data.value`).
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The `Type` representing the structure of event records.
+    /// Starts declaring event types and data source schemas.
     pub fn declare_type(&mut self) -> EventTypeBuilder<'_> {
         EventTypeBuilder { parent: self }
     }
 
     /// Includes the standard library of functions and event types in the session.
-    ///
-    /// This method pre-configures the `SessionBuilder` with a set of commonly
-    /// used functions (e.g., mathematical, string, date/time) and a default
-    /// event type definition. Calling this method is equivalent to calling
-    /// `declare_func` and `declare_agg_func` for all standard library functions,
-    /// and `declare_event_type` for the default event structure.
     pub fn use_stdlib(mut self) -> Self {
         self.declare_func("abs", &[Type::Number], Type::Number);
         self.declare_func("ceil", &[Type::Number], Type::Number);
@@ -299,14 +252,14 @@ impl SessionBuilder {
         self.declare_func("pow", &[Type::Number, Type::Number], Type::Number);
         self.declare_func("sqrt", &[Type::Number], Type::Number);
         self.declare_func("rand", &[], Type::Number);
-        self.declare_func("pi", &[Type::Number], Type::Number);
+        self.declare_func("pi", &[], Type::Number);
         self.declare_func("lower", &[Type::String], Type::String);
         self.declare_func("upper", &[Type::String], Type::String);
         self.declare_func("trim", &[Type::String], Type::String);
         self.declare_func("ltrim", &[Type::String], Type::String);
         self.declare_func("rtrim", &[Type::String], Type::String);
         self.declare_func("len", &[Type::String], Type::Number);
-        self.declare_func("instr", &[Type::String], Type::Number);
+        self.declare_func("instr", &[Type::String, Type::String], Type::Number);
         self.declare_func(
             "substring",
             &[Type::String, Type::Number, Type::Number],
@@ -332,14 +285,7 @@ impl SessionBuilder {
             &[Type::Bool, Type::Unspecified, Type::Unspecified],
             Type::Unspecified,
         );
-        self.declare_agg_func(
-            "count",
-            FunArgsBuilder {
-                args: &[Type::Bool],
-                required: 0,
-            },
-            Type::Number,
-        );
+        self.declare_agg_func("count", FunArgsBuilder::new(&[Type::Bool], 0), Type::Number);
         self.declare_agg_func("sum", &[Type::Number], Type::Number);
         self.declare_agg_func("avg", &[Type::Number], Type::Number);
         self.declare_agg_func("min", &[Type::Number], Type::Number);
@@ -370,12 +316,9 @@ impl SessionBuilder {
         self
     }
 
-    /// Builds the `Session` object with the configured analysis options.
-    ///
-    /// This consumes the `SessionBuilder` and returns a `Session` instance
-    /// ready for tokenizing, parsing, and analyzing EventQL queries.
+    /// Builds the [`Session`] object and freezes its baseline arena allocations.
     pub fn build(mut self) -> Session {
-        self.arena.types.freeze();
+        self.arena.freeze();
 
         Session {
             arena: self.arena,
@@ -385,40 +328,24 @@ impl SessionBuilder {
 }
 
 /// `Session` is the main entry point for parsing and analyzing EventQL queries.
-///
-/// It holds the necessary context, such as the expression arena and analysis options,
-/// to perform lexical analysis, parsing, and static analysis of EQL query strings.
 pub struct Session {
     arena: Arena,
     options: AnalysisOptions,
 }
 
 impl Session {
-    /// Creates a new `SessionBuilder` for configuring and building a `Session`.
-    ///
-    /// This is the recommended way to create a `Session` instance, allowing
-    /// for customization of functions, and event types.
-    ///
-    /// # Returns
-    ///
-    /// A new `SessionBuilder` instance.
+    /// Creates a new [`SessionBuilder`] for configuring and building a `Session`.
     pub fn builder() -> SessionBuilder {
         SessionBuilder::default()
     }
 
+    /// Reclaims all per-query expressions, strings, and types allocated since the session
+    /// was built (or last frozen), advancing the arena generation to catch stale handles.
+    pub fn free_space(&mut self) {
+        self.arena.free_space();
+    }
+
     /// Tokenize an EventQL query string.
-    ///
-    /// This function performs lexical analysis on the input string, converting it
-    /// into a sequence of tokens. Each token includes position information (line
-    /// and column numbers) for error reporting.
-    /// # Recognized Tokens
-    ///
-    /// - **Identifiers**: Alphanumeric names starting with a letter (e.g., `events`, `e`)
-    /// - **Keywords**: Case-insensitive SQL-like keywords detected by the parser
-    /// - **Numbers**: Floating-point literals (e.g., `42`, `3.14`)
-    /// - **Strings**: Double-quoted string literals (e.g., `"hello"`)
-    /// - **Operators**: Arithmetic (`+`, `-`, `*`, `/`), comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), logical (`AND`, `OR`, `XOR`, `NOT`)
-    /// - **Symbols**: Structural characters (`(`, `)`, `[`, `]`, `{`, `}`, `.`, `,`, `:`)
     pub fn tokenize<'a>(&self, input: &'a str) -> Result<Vec<Token<'a>>> {
         let tokens = tokenize(input)?;
         Ok(tokens)
@@ -426,14 +353,11 @@ impl Session {
 
     /// Parse an EventQL query string into an abstract syntax tree.
     ///
-    /// This is the main entry point for parsing EventQL queries. It performs both
-    /// lexical analysis (tokenization) and syntactic analysis (parsing) in a single call.
     /// # Examples
     ///
     /// ```
     /// use eventql_parser::Session;
     ///
-    /// // Parse a simple query
     /// let mut session = Session::builder().use_stdlib().build();
     /// let query = session.parse("FROM e IN events WHERE e.id == \"1\" PROJECT INTO e").unwrap();
     /// assert!(query.predicate.is_some());
@@ -444,67 +368,22 @@ impl Session {
     }
 
     /// Performs static analysis on an EventQL query.
-    ///
-    /// This function takes a raw (untyped) query and performs type checking and
-    /// variable scoping analysis. It validates that:
-    /// - All variables are properly declared
-    /// - Types match expected types in expressions and operations
-    /// - Field accesses are valid for their record types
-    /// - Function calls have the correct argument types
-    /// - Aggregate functions are only used in PROJECT INTO clauses
-    /// - Aggregate functions are not mixed with source-bound fields in projections
-    /// - Aggregate function arguments are source-bound fields (not constants or function results)
-    /// - Record literals are non-empty in projection contexts
-    ///
-    /// # Arguments
-    ///
-    /// * `options` - Configuration containing type information and default scope
-    /// * `query` - The raw query to analyze
-    ///
-    /// # Returns
-    ///
-    /// Returns a typed query on success, or an `AnalysisError` if type checking fails.
     pub fn run_static_analysis(&mut self, query: Query<Raw>) -> Result<Query<Typed>> {
         let mut analysis = self.analysis();
         Ok(analysis.analyze_query(query)?)
     }
 
     /// Converts a type name string to its corresponding [`Type`] variant.
-    ///
-    /// This function performs case-insensitive matching for built-in type names defined
-    /// in the analysis options.
-    ///
-    /// # Returns
-    ///
-    /// * `Some(Type)` - If the name matches a built-in type
-    /// * `None` - If the name doesn't match any known type
-    ///
-    /// # Built-in Type Mappings
-    ///
-    /// The following type names are recognized (case-insensitive):
-    /// - `"string"` → [`Type::String`]
-    /// - `"int"` or `"float64"` → [`Type::Number`]
-    /// - `"boolean"` → [`Type::Bool`]
-    /// - `"date"` → [`Type::Date`]
-    /// - `"time"` → [`Type::Time`]
-    /// - `"datetime"` → [`Type::DateTime`]
     pub fn resolve_type(&self, name: &str) -> Option<Type> {
         resolve_type_from_str(name)
     }
 
     /// Provides human-readable string formatting for types.
-    ///
-    /// Function types display optional parameters with a `?` suffix. For example,
-    /// a function with signature `(boolean, number?) -> string` accepts 1 or 2 arguments.
-    /// Aggregate functions use `=>` instead of `->` in their signature.
     pub fn display_type(&self, tpe: Type) -> String {
         display_type(&self.arena, tpe)
     }
 
     /// Creates an [`Analysis`] instance for fine-grained control over static analysis.
-    ///
-    /// Use this when you need to analyze individual expressions or manage scopes manually,
-    /// rather than using [`run_static_analysis`](Session::run_static_analysis) for whole queries.
     pub fn analysis(&mut self) -> Analysis<'_> {
         Analysis::new(&mut self.arena, &self.options)
     }
@@ -519,7 +398,7 @@ impl Session {
         &mut self.arena
     }
 
-    /// Returns the global [`Scope`]
+    /// Returns the global [`Scope`].
     pub fn global_scope(&self) -> &Scope {
         &self.options.default_scope
     }

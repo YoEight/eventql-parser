@@ -2,26 +2,33 @@ use serde::Serialize;
 
 pub mod analysis;
 
-/// A reference to a type stored in the [`TypeArena`](crate::arena::TypeArena).
+/// A generation-checked reference to a type stored in the [`Arena`](crate::arena::Arena).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-pub struct TypeRef(pub(crate) usize);
+pub struct TypeRef {
+    pub(crate) idx: usize,
+    pub(crate) generation: u32,
+}
 
-/// A reference to a record definition stored in the [`TypeArena`](crate::arena::TypeArena).
+/// A generation-checked reference to a record definition stored in the [`Arena`](crate::arena::Arena).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 pub struct Record {
     pub(crate) id: usize,
+    pub(crate) generation: u32,
     pub(crate) open: bool,
 }
 
-/// A reference to a function argument type list stored in the [`TypeArena`](crate::arena::TypeArena).
+/// A generation-checked reference to a function argument type list stored in the [`Arena`](crate::arena::Arena).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-pub struct ArgsRef(pub(crate) usize);
+pub struct ArgsRef {
+    pub(crate) idx: usize,
+    pub(crate) generation: u32,
+}
+
 /// Represents function argument types with optional parameter support.
 ///
 /// This type allows defining functions that have both required and optional parameters.
 /// The `needed` field specifies how many arguments are required, while `values` contains
 /// all possible argument types (both required and optional).
-///
 #[derive(Debug, Serialize, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct FunArgs {
     /// All argument types, including both required and optional parameters
@@ -39,7 +46,7 @@ pub enum Type {
     /// Type has not been determined yet
     #[default]
     Unspecified,
-    /// Numeric type (f64)
+    /// Numeric type (integers and 64-bit floats)
     Number,
     /// String type
     String,

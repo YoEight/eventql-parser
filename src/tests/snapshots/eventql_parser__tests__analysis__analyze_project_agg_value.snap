@@ -1,6 +1,7 @@
 ---
 source: src/tests/analysis.rs
-expression: "query.and_then(|q|\n{\n    q.run_static_analysis(&arena, &Default::default()).map(|q| q.view(&arena))\n})"
+assertion_line: 310
+expression: "query.and_then(|q|\n{ session.run_static_analysis(q).map(|q| q.view(&session.arena)) })"
 ---
 Ok:
   attrs:
@@ -18,7 +19,8 @@ Ok:
   predicate: ~
   group_by: ~
   order_by: ~
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:
@@ -64,7 +66,7 @@ Ok:
                       line: 2
                       col: 35
                   value:
-                    Number: 10
+                    Int: 10
   distinct: false
   meta:
     project: Number

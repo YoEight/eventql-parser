@@ -1,5 +1,6 @@
 ---
 source: src/tests/analysis.rs
+assertion_line: 445
 expression: "query.and_then(|q|\n{ session.run_static_analysis(q).map(|q| q.view(&session.arena)) })"
 ---
 Ok:
@@ -26,7 +27,8 @@ Ok:
         Id: event_type
     predicate: ~
   order_by: ~
-  limit: ~
+  skip: ~
+  top: ~
   projection:
     attrs:
       pos:
