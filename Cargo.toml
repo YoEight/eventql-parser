@@ -13,7 +13,6 @@ edition = "2024"
 
 [dependencies]
 thiserror = "2"
-nom = "8"
 nom_locate = "5"
 unicase = "2"
 
@@ -34,3 +33,15 @@ features = ["std"]
 [dev-dependencies.insta]
 version = "1.46"
 features = ["yaml", "redactions"]
+
+[dev-dependencies.criterion]
+version = "0.8"
+features = ["html_reports"]
+
+[[bench]]
+name = "pipeline"
+harness = false
+
+[[bench]]
+name = "alloc_profile"
+harness = false

@@ -87,7 +87,14 @@ impl<'a> EventTypeBuilder<'a> {
     pub fn define_record(self) -> EventTypeRecordBuilder<'a> {
         EventTypeRecordBuilder {
             inner: self,
-            props: Default::default(),
+            props: FxHashMap::default(),
+        }
+    }
+
+    fn define_record_with_capacity(self, capacity: usize) -> EventTypeRecordBuilder<'a> {
+        EventTypeRecordBuilder {
+            inner: self,
+            props: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
         }
     }
 
@@ -243,6 +250,11 @@ impl SessionBuilder {
 
     /// Includes the standard library of functions and event types in the session.
     pub fn use_stdlib(mut self) -> Self {
+        self.arena.strings.reserve_for_stdlib(512, 64);
+        self.arena.types.reserve_for_stdlib();
+        self.options.default_scope.reserve(48);
+        self.options.data_sources.reserve(4);
+
         self.declare_func("abs", &[Type::Number], Type::Number);
         self.declare_func("ceil", &[Type::Number], Type::Number);
         self.declare_func("floor", &[Type::Number], Type::Number);
@@ -297,7 +309,7 @@ impl SessionBuilder {
         self.declare_type()
             .data_source("eventtypes", Type::String)
             .data_source("subjects", Type::String)
-            .define_record()
+            .define_record_with_capacity(16)
             .prop("specversion", Type::String)
             .prop("id", Type::String)
             .prop("time", Type::DateTime)
