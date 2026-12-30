@@ -1,0 +1,209 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "Git ref (branch, tag, or SHA) to compare against on the same runner. Leave empty for a single-ref report."
+        required: false
+        default: "master"
+        type: string
+      profile:
+        description: "Sampling profile (quick ~2m, standard ~5m, thorough ~10m)"
+        required: false
+        default: "standard"
+        type: choice
+        options:
+          - quick
+          - standard
+          - thorough
+      filter:
+        description: "Optional Criterion regex filter (e.g. stage_tokenize, scale_)"
+        required: false
+        default: ""
+        type: string
+      regression_threshold:
+        description: "Percentage slowdown threshold to flag a statistically significant regression"
+        required: false
+        default: "5"
+        type: string
+      fail_on_regression:
+        description: "Fail the workflow job if any benchmark regresses beyond the threshold"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure benchmark profile and metadata
+        id: meta
+        env:
+          INPUT_PROFILE: ${{ inputs.profile }}
+        run: |
+          case "$INPUT_PROFILE" in
+            quick)
+              echo "criterion_args=--warm-up-time 1 --measurement-time 2 --sample-size 30" >> "$GITHUB_OUTPUT"
+              ;;
+            thorough)
+              echo "criterion_args=--warm-up-time 3 --measurement-time 8 --sample-size 100" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "criterion_args=--warm-up-time 2 --measurement-time 4 --sample-size 60" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+          TARGET_SHA="$(git rev-parse --short HEAD)"
+          echo "target_ref=${GITHUB_REF_NAME}@${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "rustc_version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+
+          CPU_MODEL="$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')"
+          CPU_COUNT="$(nproc)"
+          echo "runner_info=ubuntu-latest (${CPU_MODEL:-x86_64}, ${CPU_COUNT} vCPUs)" >> "$GITHUB_OUTPUT"
+
+          rm -rf target/criterion target/bench-report
+          mkdir -p target/bench-report
+
+      - name: Checkout baseline ref
+        if: ${{ inputs.baseline_ref != '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: _baseline
+
+      - name: Prepare baseline benchmark harness
+        if: ${{ inputs.baseline_ref != '' }}
+        id: baseline_meta
+        env:
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          BASE_SHA="$(git -C _baseline rev-parse --short HEAD)"
+          echo "baseline_ref=${INPUT_BASELINE_REF}@${BASE_SHA}" >> "$GITHUB_OUTPUT"
+
+          # Always run the current benchmark suite against the baseline's src/ so both
+          # sides execute identical workloads even if baseline_ref predates benches/.
+          rm -rf _baseline/benches
+          cp -R benches _baseline/benches
+
+          python3 - <<'PY'
+          import pathlib, tomllib
+
+          manifest = pathlib.Path("_baseline/Cargo.toml")
+          raw = manifest.read_text(encoding="utf-8")
+          parsed = tomllib.loads(raw)
+
+          additions = []
+          dev_deps = parsed.get("dev-dependencies", {})
+          if "criterion" not in dev_deps:
+              additions.append(
+                  '\n[dev-dependencies.criterion]\nversion = "0.8"\nfeatures = ["html_reports"]\n'
+              )
+
+          existing_benches = {b.get("name") for b in parsed.get("bench", [])}
+          for name in ("pipeline", "alloc_profile"):
+              if name not in existing_benches:
+                  additions.append(f'\n[[bench]]\nname = "{name}"\nharness = false\n')
+
+          if additions:
+              manifest.write_text(raw + "".join(additions), encoding="utf-8")
+          PY
+
+      - name: Run baseline benchmarks
+        if: ${{ inputs.baseline_ref != '' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CRITERION_ARGS: ${{ steps.meta.outputs.criterion_args }}
+          INPUT_FILTER: ${{ inputs.filter }}
+        run: |
+          set -euo pipefail
+          cd _baseline
+          FILTER_ARGS=()
+          if [ -n "$INPUT_FILTER" ]; then
+            FILTER_ARGS+=("$INPUT_FILTER")
+          fi
+          # shellcheck disable=SC2086
+          cargo bench --bench pipeline -- ${FILTER_ARGS[@]+"${FILTER_ARGS[@]}"} $CRITERION_ARGS --save-baseline base
+          cargo bench --bench alloc_profile -- --output "${CARGO_TARGET_DIR}/bench-report/alloc-baseline.json"
+
+      - name: Run target benchmarks
+        env:
+          CRITERION_ARGS: ${{ steps.meta.outputs.criterion_args }}
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+          INPUT_FILTER: ${{ inputs.filter }}
+        run: |
+          set -euo pipefail
+          FILTER_ARGS=()
+          if [ -n "$INPUT_FILTER" ]; then
+            FILTER_ARGS+=("$INPUT_FILTER")
+          fi
+          BASELINE_ARGS=()
+          if [ -n "$INPUT_BASELINE_REF" ]; then
+            BASELINE_ARGS+=(--baseline base)
+          fi
+          # shellcheck disable=SC2086
+          cargo bench --bench pipeline -- ${FILTER_ARGS[@]+"${FILTER_ARGS[@]}"} $CRITERION_ARGS ${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}
+          cargo bench --bench alloc_profile -- --output target/bench-report/alloc-current.json
+
+      - name: Generate comprehensive benchmark report
+        id: report
+        env:
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+          INPUT_THRESHOLD: ${{ inputs.regression_threshold }}
+          INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
+          TARGET_REF: ${{ steps.meta.outputs.target_ref }}
+          BASELINE_REF_FULL: ${{ steps.baseline_meta.outputs.baseline_ref }}
+          RUSTC_VERSION: ${{ steps.meta.outputs.rustc_version }}
+          RUNNER_INFO: ${{ steps.meta.outputs.runner_info }}
+        run: |
+          set -euo pipefail
+          if [ -d target/criterion ]; then
+            rm -rf target/bench-report/criterion
+            cp -R target/criterion target/bench-report/criterion
+          fi
+
+          REPORT_ARGS=(
+            --criterion-dir target/criterion
+            --alloc-current target/bench-report/alloc-current.json
+            --out-dir target/bench-report
+            --summary-out "$GITHUB_STEP_SUMMARY"
+            --regression-threshold "$INPUT_THRESHOLD"
+            --target-ref "$TARGET_REF"
+            --rustc-version "$RUSTC_VERSION"
+            --runner-info "$RUNNER_INFO"
+          )
+
+          if [ -n "$INPUT_BASELINE_REF" ]; then
+            REPORT_ARGS+=(
+              --alloc-baseline target/bench-report/alloc-baseline.json
+              --baseline-ref "$BASELINE_REF_FULL"
+            )
+          fi
+
+          if [ "$INPUT_FAIL_ON_REGRESSION" = "true" ]; then
+            REPORT_ARGS+=(--fail-on-regression)
+          fi
+
+          python3 scripts/bench_report.py "${REPORT_ARGS[@]}"
+
+      - name: Upload benchmark report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report-${{ github.run_number }}
+          path: target/bench-report/
+          retention-days: 30
+          if-no-files-found: warn

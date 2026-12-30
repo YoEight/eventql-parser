@@ -15,9 +15,8 @@ use crate::ast::{
 };
 use crate::error::ParserError;
 use crate::token::{Operator, Sym, Symbol, Token};
-use crate::{Binding, ExprRef, GroupBy, Raw, StrRef};
+use crate::{Binding, ExprRef, GroupBy, Raw, RecRef, StrRef, VecRef};
 use ordered_float::OrderedFloat;
-use rustc_hash::FxHashMap;
 
 const MAX_RECURSION_DEPTH: usize = 128;
 const MAX_AST_DEPTH: usize = 256;
@@ -36,7 +35,6 @@ pub struct Parser<'a> {
     offset: usize,
     depth: usize,
     query_depth: usize,
-    expr_heights: FxHashMap<usize, usize>,
     fallback_eof: Token<'a>,
 }
 
@@ -52,6 +50,8 @@ impl<'a> Parser<'a> {
     /// let tokens = session.tokenize("1 + 2").unwrap();
     /// ```
     pub fn new(arena: &'a mut Arena, input: &'a [Token<'a>]) -> Self {
+        arena.exprs.clear_scratch();
+        arena.exprs.reserve_for_tokens(input.len());
         let (line, col) = input.last().map_or((1, 1), |tok| (tok.line, tok.col));
         Self {
             arena,
@@ -59,7 +59,6 @@ impl<'a> Parser<'a> {
             offset: 0,
             depth: 0,
             query_depth: 0,
-            expr_heights: FxHashMap::default(),
             fallback_eof: Token::new(Sym::Eof, line, col),
         }
     }
@@ -115,8 +114,9 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[inline]
     fn expr_height(&self, expr: ExprRef) -> usize {
-        self.expr_heights.get(&expr.ptr.idx).copied().unwrap_or(1)
+        self.arena.exprs.height(expr)
     }
 
     fn alloc_expr(
@@ -164,8 +164,10 @@ impl<'a> Parser<'a> {
             return Err(ParserError::RecursionLimitExceeded(err_pos.0, err_pos.1));
         }
 
-        let expr_ref = self.arena.exprs.alloc(attrs, value);
-        self.expr_heights.insert(expr_ref.ptr.idx, height);
+        let expr_ref = self
+            .arena
+            .exprs
+            .alloc_with_height(attrs, value, height as u16);
         Ok(expr_ref)
     }
 
@@ -467,19 +469,7 @@ impl<'a> Parser<'a> {
                     ));
                 } else if matches!(self.peek().sym, Sym::Symbol(Symbol::OpenParen)) {
                     self.shift();
-                    let mut args = Vec::new();
-
-                    if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseParen)) {
-                        args.push(self.parse_subexpr()?);
-
-                        while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
-                            self.shift();
-                            args.push(self.parse_subexpr()?);
-                        }
-                    }
-
-                    expect_symbol(&self.shift(), Symbol::CloseParen)?;
-                    let args = self.arena.exprs.alloc_vec(args);
+                    let args = self.parse_subexpr_list(Symbol::CloseParen)?;
 
                     Value::App(App {
                         func: self.arena.strings.alloc_no_case(name),
@@ -501,36 +491,10 @@ impl<'a> Parser<'a> {
             }
 
             Sym::Symbol(Symbol::OpenBracket) => {
-                let mut elems = Vec::new();
-
-                if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseBracket)) {
-                    elems.push(self.parse_subexpr()?);
-
-                    while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
-                        self.shift();
-                        elems.push(self.parse_subexpr()?);
-                    }
-                }
-
-                expect_symbol(&self.shift(), Symbol::CloseBracket)?;
-                Value::Array(self.arena.exprs.alloc_vec(elems))
+                Value::Array(self.parse_subexpr_list(Symbol::CloseBracket)?)
             }
 
-            Sym::Symbol(Symbol::OpenBrace) => {
-                let mut fields = Vec::new();
-
-                if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseBrace)) {
-                    fields.push(self.parse_record_field()?);
-
-                    while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
-                        self.shift();
-                        fields.push(self.parse_record_field()?);
-                    }
-                }
-
-                expect_symbol(&self.shift(), Symbol::CloseBrace)?;
-                Value::Record(self.arena.exprs.alloc_rec(fields))
-            }
+            Sym::Symbol(Symbol::OpenBrace) => Value::Record(self.parse_record_fields()?),
 
             Sym::Eof => return Err(ParserError::UnexpectedEof),
 
@@ -544,6 +508,58 @@ impl<'a> Parser<'a> {
         };
 
         self.alloc_expr(attrs, value, (token.line, token.col))
+    }
+
+    fn parse_subexpr_list(&mut self, closing: Symbol) -> ParseResult<VecRef> {
+        let mark = self.arena.exprs.scratch_expr_mark();
+        let res = (|| -> ParseResult<()> {
+            if !matches!(self.peek().sym, Sym::Symbol(sym) if sym == closing) {
+                let first = self.parse_subexpr()?;
+                self.arena.exprs.push_scratch_expr(first);
+
+                while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
+                    self.shift();
+                    let next = self.parse_subexpr()?;
+                    self.arena.exprs.push_scratch_expr(next);
+                }
+            }
+
+            expect_symbol(&self.shift(), closing)
+        })();
+
+        match res {
+            Ok(()) => Ok(self.arena.exprs.commit_scratch_vec(mark)),
+            Err(err) => {
+                self.arena.exprs.truncate_scratch_exprs(mark);
+                Err(err)
+            }
+        }
+    }
+
+    fn parse_record_fields(&mut self) -> ParseResult<RecRef> {
+        let mark = self.arena.exprs.scratch_field_mark();
+        let res = (|| -> ParseResult<()> {
+            if !matches!(self.peek().sym, Sym::Symbol(Symbol::CloseBrace)) {
+                let first = self.parse_record_field()?;
+                self.arena.exprs.push_scratch_field(first);
+
+                while matches!(self.peek().sym, Sym::Symbol(Symbol::Comma)) {
+                    self.shift();
+                    let next = self.parse_record_field()?;
+                    self.arena.exprs.push_scratch_field(next);
+                }
+            }
+
+            expect_symbol(&self.shift(), Symbol::CloseBrace)
+        })();
+
+        match res {
+            Ok(()) => Ok(self.arena.exprs.commit_scratch_rec(mark)),
+            Err(err) => {
+                self.arena.exprs.truncate_scratch_fields(mark);
+                Err(err)
+            }
+        }
     }
 
     fn parse_record_field(&mut self) -> ParseResult<Field> {
@@ -627,7 +643,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query_inner(&mut self) -> ParseResult<Query<Raw>> {
-        let mut sources = Vec::new();
+        let mut sources = Vec::with_capacity(1);
         let pos = self.peek().into();
 
         while self.peek_keyword("from") {

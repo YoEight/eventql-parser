@@ -60,6 +60,10 @@ pub struct Scope {
 }
 
 impl Scope {
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
     /// Checks if the scope contains no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -1755,9 +1759,10 @@ impl<'a> Analysis<'a> {
         }
 
         if matches!(expect, Type::Unspecified) {
-            let mut record = FxHashMap::default();
+            let field_count = self.arena.exprs.rec(fields).len();
+            let mut record = self.arena.types.take_record_map(field_count);
             let mut null_keys = Vec::new();
-            for idx in self.arena.exprs.rec_idxes(fields) {
+            for idx in 0..field_count {
                 let field = self.arena.exprs.rec_get(fields, idx);
                 let field_tpe = self.analyze_expr(ctx, field.expr, Type::Unspecified)?;
                 if matches!(field_tpe, Type::Unspecified) && self.is_expr_known_null(field.expr)? {
@@ -2635,8 +2640,9 @@ impl<'a> Analysis<'a> {
                 self.arena.types.alloc_array_of(project)
             }
             Value::Record(fields) => {
-                let mut props = FxHashMap::default();
-                for idx in self.arena.exprs.rec_idxes(fields) {
+                let field_count = self.arena.exprs.rec(fields).len();
+                let mut props = self.arena.types.take_record_map(field_count);
+                for idx in 0..field_count {
                     let field = self.arena.exprs.rec_get(fields, idx);
                     let tpe = self.project_type(field.expr, depth + 1)?;
                     props.insert(field.name, tpe);

@@ -1,11 +1,10 @@
 //! Lexical analysis (tokenization) for EventQL.
 //!
-//! This module provides the tokenizer that converts raw EventQL query strings
-//! into a sequence of tokens conforming to the EventQL 1.2.0 grammar.
+//! This module provides a single-pass tokenizer conforming to the EventQL 1.2.0 grammar
+//! with `O(1)` incremental line and UTF-8 column tracking.
 
 use crate::error::LexerError;
-use crate::token::{Operator, Sym, Symbol, Text, Token};
-use nom::Input;
+use crate::token::{Operator, Sym, Symbol, Token};
 use std::borrow::Cow;
 
 /// Tokenize an EventQL query string.
@@ -16,298 +15,409 @@ use std::borrow::Cow;
 /// 64-bit integer and floating-point literals, Unicode/underscore identifiers,
 /// operators, and structural symbols.
 pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, LexerError> {
-    let mut span = Text::new(input);
-    let mut tokens = Vec::new();
+    let mut lexer = Lexer::new(input);
+    lexer.tokenize_all()
+}
 
-    loop {
-        span = skip_whitespace_and_comments(span)?;
+struct Lexer<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: u32,
+    col: u32,
+}
 
-        let (remaining, token) = lex_token(span, &tokens)?;
-        let is_eof = matches!(token.sym, Sym::Eof);
-        tokens.push(token);
-        span = remaining;
-
-        if is_eof {
-            break;
+impl<'a> Lexer<'a> {
+    #[inline]
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
         }
     }
 
-    Ok(tokens)
-}
+    fn tokenize_all(&mut self) -> Result<Vec<Token<'a>>, LexerError> {
+        let mut tokens = Vec::with_capacity((self.bytes.len() / 3 + 4).max(8));
 
-fn span_pos(span: Text<'_>) -> (u32, u32) {
-    (span.location_line(), span.get_utf8_column() as u32)
-}
+        loop {
+            self.skip_whitespace_and_comments()?;
 
-fn skip_whitespace_and_comments(mut span: Text<'_>) -> Result<Text<'_>, LexerError> {
-    loop {
-        let frag = *span.fragment();
-
-        let ws_bytes: usize = frag
-            .chars()
-            .take_while(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
-            .map(char::len_utf8)
-            .sum();
-        if ws_bytes > 0 {
-            span = span.take_from(ws_bytes);
-            continue;
-        }
-
-        if let Some(after_slashes) = frag.strip_prefix("//") {
-            let comment_len: usize = after_slashes
-                .chars()
-                .take_while(|&c| c != '\r' && c != '\n')
-                .map(char::len_utf8)
-                .sum();
-            span = span.take_from(2 + comment_len);
-            continue;
-        }
-
-        if let Some(after_open) = frag.strip_prefix("/*") {
-            if let Some(end_offset) = after_open.find("*/") {
-                span = span.take_from(2 + end_offset + 2);
-                continue;
+            if self.pos >= self.bytes.len() {
+                tokens.push(Token {
+                    sym: Sym::Eof,
+                    line: self.line,
+                    col: self.col,
+                    raw: "",
+                });
+                return Ok(tokens);
             }
-            return Err(LexerError::IncompleteInput);
+
+            let token = self.next_token(&tokens)?;
+            tokens.push(token);
+        }
+    }
+
+    #[inline]
+    fn skip_whitespace_and_comments(&mut self) -> Result<(), LexerError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+
+        while self.pos < len {
+            let b = bytes[self.pos];
+            match b {
+                b' ' | b'\t' | b'\r' => {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                }
+                b'/' if self.pos + 1 < len && bytes[self.pos + 1] == b'/' => {
+                    self.pos += 2;
+                    self.col += 2;
+                    while self.pos < len {
+                        let cb = bytes[self.pos];
+                        if cb == b'\r' || cb == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                        if (cb & 0xC0) != 0x80 {
+                            self.col += 1;
+                        }
+                    }
+                }
+                b'/' if self.pos + 1 < len && bytes[self.pos + 1] == b'*' => {
+                    self.pos += 2;
+                    self.col += 2;
+                    let mut closed = false;
+                    while self.pos < len {
+                        let cb = bytes[self.pos];
+                        if cb == b'*' && self.pos + 1 < len && bytes[self.pos + 1] == b'/' {
+                            self.pos += 2;
+                            self.col += 2;
+                            closed = true;
+                            break;
+                        }
+                        if cb == b'\n' {
+                            self.line += 1;
+                            self.col = 1;
+                        } else if (cb & 0xC0) != 0x80 {
+                            self.col += 1;
+                        }
+                        self.pos += 1;
+                    }
+                    if !closed {
+                        return Err(LexerError::IncompleteInput);
+                    }
+                }
+                _ => break,
+            }
         }
 
-        return Ok(span);
+        Ok(())
     }
-}
 
-fn lex_token<'a>(
-    span: Text<'a>,
-    prior_tokens: &[Token<'a>],
-) -> Result<(Text<'a>, Token<'a>), LexerError> {
-    let frag = *span.fragment();
-    let (line, col) = span_pos(span);
+    #[inline]
+    fn next_token(&mut self, prior_tokens: &[Token<'a>]) -> Result<Token<'a>, LexerError> {
+        let line = self.line;
+        let col = self.col;
+        let b = self.bytes[self.pos];
 
-    let Some(first) = frag.chars().next() else {
-        return Ok((
-            span,
-            Token {
-                sym: Sym::Eof,
-                line,
-                col,
-                raw: "",
-            },
-        ));
-    };
-
-    if let Some(sym) = match_symbol(first) {
-        let raw = &frag[..1];
-        return Ok((
-            span.take_from(1),
-            Token {
+        let symbol = match b {
+            b'(' => Some(Symbol::OpenParen),
+            b')' => Some(Symbol::CloseParen),
+            b'.' => Some(Symbol::Dot),
+            b',' => Some(Symbol::Comma),
+            b':' => Some(Symbol::Colon),
+            b'[' => Some(Symbol::OpenBracket),
+            b']' => Some(Symbol::CloseBracket),
+            b'{' => Some(Symbol::OpenBrace),
+            b'}' => Some(Symbol::CloseBrace),
+            _ => None,
+        };
+        if let Some(sym) = symbol {
+            let start = self.pos;
+            self.pos += 1;
+            self.col += 1;
+            return Ok(Token {
                 sym: Sym::Symbol(sym),
                 line,
                 col,
-                raw,
-            },
-        ));
-    }
-
-    if matches!(first, '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '=') {
-        return lex_operator(span);
-    }
-
-    if first == '"' || first == '\'' {
-        return lex_string(span, first);
-    }
-
-    if first.is_ascii_digit() {
-        return lex_number(span, prior_tokens);
-    }
-
-    if is_ident_start(first) {
-        return Ok(lex_ident(span));
-    }
-
-    Err(LexerError::InvalidSymbol(line, col))
-}
-
-fn match_symbol(c: char) -> Option<Symbol> {
-    match c {
-        '(' => Some(Symbol::OpenParen),
-        ')' => Some(Symbol::CloseParen),
-        '.' => Some(Symbol::Dot),
-        ',' => Some(Symbol::Comma),
-        ':' => Some(Symbol::Colon),
-        '[' => Some(Symbol::OpenBracket),
-        ']' => Some(Symbol::CloseBracket),
-        '{' => Some(Symbol::OpenBrace),
-        '}' => Some(Symbol::CloseBrace),
-        _ => None,
-    }
-}
-
-fn lex_operator(span: Text<'_>) -> Result<(Text<'_>, Token<'_>), LexerError> {
-    let frag = *span.fragment();
-    let (line, col) = span_pos(span);
-
-    let (op, len) = if frag.starts_with("==") {
-        (Operator::Eq, 2)
-    } else if frag.starts_with("!=") {
-        (Operator::Neq, 2)
-    } else if frag.starts_with("<=") {
-        (Operator::Lte, 2)
-    } else if frag.starts_with(">=") {
-        (Operator::Gte, 2)
-    } else {
-        match frag.as_bytes()[0] {
-            b'+' => (Operator::Add, 1),
-            b'-' => (Operator::Sub, 1),
-            b'*' => (Operator::Mul, 1),
-            b'/' => (Operator::Div, 1),
-            b'%' => (Operator::Mod, 1),
-            b'<' => (Operator::Lt, 1),
-            b'>' => (Operator::Gt, 1),
-            _ => return Err(LexerError::InvalidSymbol(line, col)),
+                raw: &self.input[start..self.pos],
+            });
         }
-    };
 
-    let raw = &frag[..len];
-    Ok((
-        span.take_from(len),
-        Token {
+        match b {
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' | b'=' => {
+                self.scan_operator(b, line, col)
+            }
+            b'"' | b'\'' => self.scan_string(b, line, col),
+            b'0'..=b'9' => self.scan_number(prior_tokens, line, col),
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => Ok(self.scan_ident(line, col)),
+            _ if b >= 0x80 => {
+                let first = self.input[self.pos..].chars().next().unwrap();
+                if is_ident_start(first) {
+                    Ok(self.scan_ident(line, col))
+                } else {
+                    Err(LexerError::InvalidSymbol(line, col))
+                }
+            }
+            _ => Err(LexerError::InvalidSymbol(line, col)),
+        }
+    }
+
+    #[inline]
+    fn scan_operator(&mut self, first: u8, line: u32, col: u32) -> Result<Token<'a>, LexerError> {
+        let start = self.pos;
+        let has_eq = self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=';
+
+        let (op, width) = match (first, has_eq) {
+            (b'=', true) => (Operator::Eq, 2),
+            (b'!', true) => (Operator::Neq, 2),
+            (b'<', true) => (Operator::Lte, 2),
+            (b'>', true) => (Operator::Gte, 2),
+            (b'+', _) => (Operator::Add, 1),
+            (b'-', _) => (Operator::Sub, 1),
+            (b'*', _) => (Operator::Mul, 1),
+            (b'/', _) => (Operator::Div, 1),
+            (b'%', _) => (Operator::Mod, 1),
+            (b'<', false) => (Operator::Lt, 1),
+            (b'>', false) => (Operator::Gt, 1),
+            _ => return Err(LexerError::InvalidSymbol(line, col)),
+        };
+
+        self.pos += width;
+        self.col += width as u32;
+        Ok(Token {
             sym: Sym::Operator(op),
             line,
             col,
-            raw,
-        },
-    ))
-}
+            raw: &self.input[start..self.pos],
+        })
+    }
 
-fn lex_string(span: Text<'_>, quote: char) -> Result<(Text<'_>, Token<'_>), LexerError> {
-    let frag = *span.fragment();
-    let (line, col) = span_pos(span);
-    let inner = &frag[1..];
+    #[inline]
+    fn scan_string(&mut self, quote: u8, line: u32, col: u32) -> Result<Token<'a>, LexerError> {
+        let raw_start = self.pos;
+        self.pos += 1;
+        self.col += 1;
+        let content_start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
 
-    let mut chars = inner.char_indices();
-    let mut has_escapes = false;
-    let mut unescaped = String::new();
+        let mut has_escapes = false;
+        let mut unescaped = String::new();
 
-    while let Some((idx, ch)) = chars.next() {
-        if ch == quote {
-            let content = if has_escapes {
-                Cow::Owned(unescaped)
-            } else {
-                Cow::Borrowed(&inner[..idx])
-            };
-            let consumed = 1 + idx + 1;
-            return Ok((
-                span.take_from(consumed),
-                Token {
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == quote {
+                let content = if has_escapes {
+                    Cow::Owned(unescaped)
+                } else {
+                    Cow::Borrowed(&self.input[content_start..self.pos])
+                };
+                self.pos += 1;
+                self.col += 1;
+                return Ok(Token {
                     sym: Sym::String(content),
                     line,
                     col,
-                    raw: &frag[..consumed],
-                },
-            ));
-        }
-
-        if ch == '\r' || ch == '\n' {
-            let err_span = span.take_from(1 + idx);
-            let (eline, ecol) = span_pos(err_span);
-            return Err(LexerError::InvalidSymbol(eline, ecol));
-        }
-
-        if ch == '\\' {
-            if !has_escapes {
-                has_escapes = true;
-                unescaped.push_str(&inner[..idx]);
+                    raw: &self.input[raw_start..self.pos],
+                });
             }
 
-            let Some((_, esc)) = chars.next() else {
-                return Err(LexerError::IncompleteInput);
-            };
+            if b == b'\r' || b == b'\n' {
+                return Err(LexerError::InvalidSymbol(self.line, self.col));
+            }
 
-            let mapped = match esc {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '"' => '"',
-                '\'' => '\'',
-                '\\' => '\\',
-                _ => {
-                    let err_span = span.take_from(1 + idx);
-                    let (eline, ecol) = span_pos(err_span);
-                    return Err(LexerError::InvalidEscapeSequence(eline, ecol));
+            if b == b'\\' {
+                if !has_escapes {
+                    has_escapes = true;
+                    unescaped.push_str(&self.input[content_start..self.pos]);
                 }
-            };
-            unescaped.push(mapped);
-            continue;
+                let esc_line = self.line;
+                let esc_col = self.col;
+                self.pos += 1;
+                self.col += 1;
+                if self.pos >= len {
+                    return Err(LexerError::IncompleteInput);
+                }
+                let mapped = match bytes[self.pos] {
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'"' => '"',
+                    b'\'' => '\'',
+                    b'\\' => '\\',
+                    _ => return Err(LexerError::InvalidEscapeSequence(esc_line, esc_col)),
+                };
+                self.pos += 1;
+                self.col += 1;
+                unescaped.push(mapped);
+                continue;
+            }
+
+            if b < 0x80 {
+                if has_escapes {
+                    unescaped.push(b as char);
+                }
+                self.pos += 1;
+                self.col += 1;
+            } else {
+                let ch = self.input[self.pos..].chars().next().unwrap();
+                if has_escapes {
+                    unescaped.push(ch);
+                }
+                self.pos += ch.len_utf8();
+                self.col += 1;
+            }
         }
 
-        if has_escapes {
-            unescaped.push(ch);
-        }
+        Err(LexerError::IncompleteInput)
     }
 
-    Err(LexerError::IncompleteInput)
-}
+    #[inline]
+    fn scan_number(
+        &mut self,
+        prior_tokens: &[Token<'a>],
+        line: u32,
+        col: u32,
+    ) -> Result<Token<'a>, LexerError> {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
 
-fn lex_number<'a>(
-    span: Text<'a>,
-    prior_tokens: &[Token<'a>],
-) -> Result<(Text<'a>, Token<'a>), LexerError> {
-    let frag = *span.fragment();
-    let (line, col) = span_pos(span);
+        let mut int_val: u64 = 0;
+        let mut overflowed = false;
+        while self.pos < len && bytes[self.pos].is_ascii_digit() {
+            let digit = (bytes[self.pos] - b'0') as u64;
+            match int_val.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+                Some(next) => int_val = next,
+                None => overflowed = true,
+            }
+            self.pos += 1;
+        }
 
-    let int_len = frag.bytes().take_while(|b| b.is_ascii_digit()).count();
-
-    let after_int = &frag[int_len..];
-    if let Some(after_dot) = after_int.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
-
-        if frac_len > 0 {
-            let total_len = int_len + 1 + frac_len;
-            let raw = &frag[..total_len];
+        if self.pos + 1 < len && bytes[self.pos] == b'.' && bytes[self.pos + 1].is_ascii_digit() {
+            self.pos += 2;
+            while self.pos < len && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            let raw = &self.input[start..self.pos];
+            self.col += (self.pos - start) as u32;
             let value: f64 = raw
                 .parse()
                 .ok()
                 .filter(|v: &f64| v.is_finite())
                 .ok_or(LexerError::InvalidNumber(line, col))?;
 
-            return Ok((
-                span.take_from(total_len),
-                Token {
-                    sym: Sym::Float(value),
-                    line,
-                    col,
-                    raw,
-                },
-            ));
+            return Ok(Token {
+                sym: Sym::Float(value),
+                line,
+                col,
+                raw,
+            });
         }
-    }
 
-    let raw = &frag[..int_len];
-    let uval: u64 = raw
-        .parse()
-        .map_err(|_| LexerError::InvalidNumber(line, col))?;
+        let raw = &self.input[start..self.pos];
+        self.col += (self.pos - start) as u32;
 
-    let value = if let Ok(ival) = i64::try_from(uval) {
-        ival
-    } else if uval == (i64::MAX as u64) + 1 && is_preceded_by_unary_minus(prior_tokens) {
-        let after_num = skip_whitespace_and_comments(span.take_from(int_len))?;
-        let next_frag = *after_num.fragment();
-        if next_frag.starts_with('.') || next_frag.starts_with('[') {
+        if overflowed {
             return Err(LexerError::InvalidNumber(line, col));
         }
-        i64::MIN
-    } else {
-        return Err(LexerError::InvalidNumber(line, col));
-    };
 
-    Ok((
-        span.take_from(int_len),
-        Token {
+        let value = if let Ok(ival) = i64::try_from(int_val) {
+            ival
+        } else if int_val == (i64::MAX as u64) + 1 && is_preceded_by_unary_minus(prior_tokens) {
+            let mut lookahead = Lexer {
+                input: self.input,
+                bytes: self.bytes,
+                pos: self.pos,
+                line: self.line,
+                col: self.col,
+            };
+            lookahead.skip_whitespace_and_comments()?;
+            if lookahead.pos < len && (bytes[lookahead.pos] == b'.' || bytes[lookahead.pos] == b'[')
+            {
+                return Err(LexerError::InvalidNumber(line, col));
+            }
+            i64::MIN
+        } else {
+            return Err(LexerError::InvalidNumber(line, col));
+        };
+
+        Ok(Token {
             sym: Sym::Int(value),
             line,
             col,
             raw,
-        },
-    ))
+        })
+    }
+
+    #[inline]
+    fn scan_ident(&mut self, line: u32, col: u32) -> Token<'a> {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b < 0x80 {
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    self.pos += 1;
+                    self.col += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = self.input[self.pos..].chars().next().unwrap();
+                if is_ident_continue(ch) {
+                    self.pos += ch.len_utf8();
+                    self.col += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let raw = &self.input[start..self.pos];
+        let sym = match raw.len() {
+            2 => {
+                if raw.eq_ignore_ascii_case("or") {
+                    Sym::Operator(Operator::Or)
+                } else if raw.eq_ignore_ascii_case("as") {
+                    Sym::Operator(Operator::As)
+                } else {
+                    Sym::Id(raw)
+                }
+            }
+            3 => {
+                if raw.eq_ignore_ascii_case("and") {
+                    Sym::Operator(Operator::And)
+                } else if raw.eq_ignore_ascii_case("xor") {
+                    Sym::Operator(Operator::Xor)
+                } else if raw.eq_ignore_ascii_case("not") {
+                    Sym::Operator(Operator::Not)
+                } else {
+                    Sym::Id(raw)
+                }
+            }
+            8 if raw.eq_ignore_ascii_case("contains") => Sym::Operator(Operator::Contains),
+            _ => Sym::Id(raw),
+        };
+
+        Token {
+            sym,
+            line,
+            col,
+            raw,
+        }
+    }
 }
 
 fn is_preceded_by_unary_minus(prior_tokens: &[Token<'_>]) -> bool {
@@ -343,53 +453,12 @@ fn is_preceded_by_unary_minus(prior_tokens: &[Token<'_>]) -> bool {
     }
 }
 
-fn lex_ident(span: Text<'_>) -> (Text<'_>, Token<'_>) {
-    let frag = *span.fragment();
-    let (line, col) = span_pos(span);
-
-    let mut len = 0;
-    for (idx, ch) in frag.char_indices() {
-        if idx == 0 {
-            len = ch.len_utf8();
-        } else if is_ident_continue(ch) {
-            len = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    let raw = &frag[..len];
-    let sym = if raw.eq_ignore_ascii_case("and") {
-        Sym::Operator(Operator::And)
-    } else if raw.eq_ignore_ascii_case("or") {
-        Sym::Operator(Operator::Or)
-    } else if raw.eq_ignore_ascii_case("xor") {
-        Sym::Operator(Operator::Xor)
-    } else if raw.eq_ignore_ascii_case("not") {
-        Sym::Operator(Operator::Not)
-    } else if raw.eq_ignore_ascii_case("contains") {
-        Sym::Operator(Operator::Contains)
-    } else if raw.eq_ignore_ascii_case("as") {
-        Sym::Operator(Operator::As)
-    } else {
-        Sym::Id(raw)
-    };
-
-    (
-        span.take_from(len),
-        Token {
-            sym,
-            line,
-            col,
-            raw,
-        },
-    )
-}
-
+#[inline]
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || (!c.is_ascii() && !c.is_whitespace())
 }
 
+#[inline]
 fn is_ident_continue(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace())
 }

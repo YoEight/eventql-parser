@@ -7,13 +7,60 @@ use std::hash::BuildHasher;
 use std::ops::Range;
 use unicase::Ascii;
 
+const MAX_POOLED_RECORD_MAPS: usize = 32;
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Slot<T> {
     pub(crate) generation: u32,
     pub(crate) value: T,
 }
 
-/// An arena-based allocator for interning strings.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct StrSpan {
+    start: u32,
+    len: u32,
+    #[serde(skip_serializing)]
+    hash: u64,
+    #[serde(skip_serializing)]
+    nocase: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+enum StrBucket {
+    One(StrRef),
+    Many(Vec<StrRef>),
+}
+
+impl StrBucket {
+    #[inline]
+    fn as_slice(&self) -> &[StrRef] {
+        match self {
+            Self::One(sr) => std::slice::from_ref(sr),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+
+    fn push(&mut self, sr: StrRef) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, sr]);
+            }
+            Self::Many(vec) => vec.push(sr),
+        }
+    }
+
+    fn retain_below(&mut self, offset: usize) -> bool {
+        match self {
+            Self::One(sr) => sr.idx < offset,
+            Self::Many(vec) => {
+                vec.retain(|sr| sr.idx < offset);
+                !vec.is_empty()
+            }
+        }
+    }
+}
+
+/// An arena-based allocator for interning strings into a single contiguous buffer.
 ///
 /// Deduplicates strings with full equality verification on hash buckets, supports
 /// both case-sensitive and ASCII case-insensitive lookups, and tracks generations
@@ -25,15 +72,26 @@ pub(crate) struct StringArena<H = FxBuildHasher> {
 
     generation: u32,
     offset: usize,
+    #[serde(skip_serializing)]
+    buf_offset: usize,
 
-    exact_cache: FxHashMap<u64, Vec<StrRef>>,
-    nocase_cache: FxHashMap<u64, Vec<StrRef>>,
-    slots: Vec<Slot<String>>,
+    exact_cache: FxHashMap<u64, StrBucket>,
+    nocase_cache: FxHashMap<u64, StrBucket>,
+    buf: String,
+    slots: Vec<Slot<StrSpan>>,
 }
 
 impl<H: BuildHasher> StringArena<H> {
+    pub fn reserve_for_stdlib(&mut self, bytes: usize, entries: usize) {
+        self.buf.reserve(bytes);
+        self.slots.reserve(entries);
+        self.exact_cache.reserve(entries / 2);
+        self.nocase_cache.reserve(entries);
+    }
+
     pub fn freeze(&mut self) {
         self.offset = self.slots.len();
+        self.buf_offset = self.buf.len();
         self.generation = self
             .generation
             .checked_add(1)
@@ -42,18 +100,20 @@ impl<H: BuildHasher> StringArena<H> {
 
     pub fn free_space(&mut self) {
         if self.slots.len() > self.offset {
-            self.slots.truncate(self.offset);
             let offset = self.offset;
-
-            for bucket in self.exact_cache.values_mut() {
-                bucket.retain(|sr| sr.idx < offset);
+            for slot in self.slots.drain(offset..) {
+                let cache = if slot.value.nocase {
+                    &mut self.nocase_cache
+                } else {
+                    &mut self.exact_cache
+                };
+                if let Entry::Occupied(mut entry) = cache.entry(slot.value.hash)
+                    && !entry.get_mut().retain_below(offset)
+                {
+                    entry.remove();
+                }
             }
-            self.exact_cache.retain(|_, bucket| !bucket.is_empty());
-
-            for bucket in self.nocase_cache.values_mut() {
-                bucket.retain(|sr| sr.idx < offset);
-            }
-            self.nocase_cache.retain(|_, bucket| !bucket.is_empty());
+            self.buf.truncate(self.buf_offset);
         }
 
         self.generation = self
@@ -62,16 +122,27 @@ impl<H: BuildHasher> StringArena<H> {
             .expect("arena generation overflow");
     }
 
+    #[inline]
+    fn span_str(&self, span: StrSpan) -> &str {
+        let start = span.start as usize;
+        &self.buf[start..start + span.len as usize]
+    }
+
     /// Interns a string with exact case matching and returns its [`StrRef`].
+    #[inline]
     pub fn alloc(&mut self, value: &str) -> StrRef {
         let exact_hash = self.hasher.hash_one(value);
         if let Some(bucket) = self.exact_cache.get(&exact_hash) {
-            for &sr in bucket {
-                if self.slots[sr.idx].value == value {
+            for &sr in bucket.as_slice() {
+                if self.span_str(self.slots[sr.idx].value) == value {
                     return sr;
                 }
             }
         }
+
+        let start = u32::try_from(self.buf.len()).expect("string arena buffer exceeded u32::MAX");
+        let len = u32::try_from(value.len()).expect("interned string exceeded u32::MAX");
+        self.buf.push_str(value);
 
         let key = StrRef {
             idx: self.slots.len(),
@@ -79,9 +150,19 @@ impl<H: BuildHasher> StringArena<H> {
         };
         self.slots.push(Slot {
             generation: self.generation,
-            value: value.to_owned(),
+            value: StrSpan {
+                start,
+                len,
+                hash: exact_hash,
+                nocase: false,
+            },
         });
-        self.exact_cache.entry(exact_hash).or_default().push(key);
+        match self.exact_cache.entry(exact_hash) {
+            Entry::Occupied(mut entry) => entry.get_mut().push(key),
+            Entry::Vacant(entry) => {
+                entry.insert(StrBucket::One(key));
+            }
+        }
 
         key
     }
@@ -90,15 +171,23 @@ impl<H: BuildHasher> StringArena<H> {
     ///
     /// Two strings that differ only in ASCII case resolve to the same [`StrRef`].
     /// The original casing of the first insertion is preserved.
+    #[inline]
     pub fn alloc_no_case(&mut self, value: &str) -> StrRef {
         let nocase_hash = self.hasher.hash_one(Ascii::new(value));
         if let Some(bucket) = self.nocase_cache.get(&nocase_hash) {
-            for &sr in bucket {
-                if self.slots[sr.idx].value.eq_ignore_ascii_case(value) {
+            for &sr in bucket.as_slice() {
+                if self
+                    .span_str(self.slots[sr.idx].value)
+                    .eq_ignore_ascii_case(value)
+                {
                     return sr;
                 }
             }
         }
+
+        let start = u32::try_from(self.buf.len()).expect("string arena buffer exceeded u32::MAX");
+        let len = u32::try_from(value.len()).expect("interned string exceeded u32::MAX");
+        self.buf.push_str(value);
 
         let key = StrRef {
             idx: self.slots.len(),
@@ -106,23 +195,31 @@ impl<H: BuildHasher> StringArena<H> {
         };
         self.slots.push(Slot {
             generation: self.generation,
-            value: value.to_owned(),
+            value: StrSpan {
+                start,
+                len,
+                hash: nocase_hash,
+                nocase: true,
+            },
         });
-        self.nocase_cache.entry(nocase_hash).or_default().push(key);
+        match self.nocase_cache.entry(nocase_hash) {
+            Entry::Occupied(mut entry) => entry.get_mut().push(key),
+            Entry::Vacant(entry) => {
+                entry.insert(StrBucket::One(key));
+            }
+        }
 
         key
     }
 
     /// Looks up a previously interned exact-case string (such as a record field name,
     /// string literal, or subject pattern).
-    ///
-    /// For case-insensitive identifiers (variable bindings, function names, and data sources),
-    /// use [`str_ref_no_case`](StringArena::str_ref_no_case).
+    #[inline]
     pub fn str_ref(&self, value: &str) -> Option<StrRef> {
         let exact_hash = self.hasher.hash_one(value);
         if let Some(bucket) = self.exact_cache.get(&exact_hash) {
-            for &sr in bucket {
-                if self.slots[sr.idx].value == value {
+            for &sr in bucket.as_slice() {
+                if self.span_str(self.slots[sr.idx].value) == value {
                     return Some(sr);
                 }
             }
@@ -132,11 +229,15 @@ impl<H: BuildHasher> StringArena<H> {
     }
 
     /// Looks up a previously interned string using ASCII case-insensitive matching.
+    #[inline]
     pub fn str_ref_no_case(&self, value: &str) -> Option<StrRef> {
         let nocase_hash = self.hasher.hash_one(Ascii::new(value));
         if let Some(bucket) = self.nocase_cache.get(&nocase_hash) {
-            for &sr in bucket {
-                if self.slots[sr.idx].value.eq_ignore_ascii_case(value) {
+            for &sr in bucket.as_slice() {
+                if self
+                    .span_str(self.slots[sr.idx].value)
+                    .eq_ignore_ascii_case(value)
+                {
                     return Some(sr);
                 }
             }
@@ -150,6 +251,7 @@ impl<H: BuildHasher> StringArena<H> {
     /// # Panics
     ///
     /// Panics if the [`StrRef`] is out of bounds or belongs to a freed arena generation.
+    #[inline]
     pub fn get(&self, key: StrRef) -> &str {
         let slot = self
             .slots
@@ -159,7 +261,7 @@ impl<H: BuildHasher> StringArena<H> {
             slot.generation, key.generation,
             "stale StrRef from a freed arena generation"
         );
-        &slot.value
+        self.span_str(slot.value)
     }
 }
 
@@ -174,7 +276,13 @@ pub struct Expr {
     pub value: Value,
 }
 
-/// An arena-based allocator for EventQL expressions.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct PoolRange {
+    start: u32,
+    len: u32,
+}
+
+/// An arena-based allocator for EventQL expressions backed by flat pools.
 #[derive(Default, Serialize)]
 pub(crate) struct ExprArena {
     #[serde(skip_serializing)]
@@ -183,18 +291,30 @@ pub(crate) struct ExprArena {
     generation: u32,
     expr_offset: usize,
     vec_offset: usize,
+    vec_items_offset: usize,
     rec_offset: usize,
+    rec_fields_offset: usize,
 
     exprs: Vec<Slot<Expr>>,
-    vecs: Vec<Slot<Vec<ExprRef>>>,
-    recs: Vec<Slot<Vec<Field>>>,
+    #[serde(skip_serializing)]
+    expr_heights: Vec<u16>,
+    vecs: Vec<Slot<PoolRange>>,
+    vec_items: Vec<ExprRef>,
+    recs: Vec<Slot<PoolRange>>,
+    rec_fields: Vec<Field>,
+    #[serde(skip_serializing)]
+    scratch_exprs: Vec<ExprRef>,
+    #[serde(skip_serializing)]
+    scratch_fields: Vec<Field>,
 }
 
 impl ExprArena {
     pub fn freeze(&mut self) {
         self.expr_offset = self.exprs.len();
         self.vec_offset = self.vecs.len();
+        self.vec_items_offset = self.vec_items.len();
         self.rec_offset = self.recs.len();
+        self.rec_fields_offset = self.rec_fields.len();
         self.generation = self
             .generation
             .checked_add(1)
@@ -203,16 +323,109 @@ impl ExprArena {
 
     pub fn free_space(&mut self) {
         self.exprs.truncate(self.expr_offset);
+        self.expr_heights.truncate(self.expr_offset);
         self.vecs.truncate(self.vec_offset);
+        self.vec_items.truncate(self.vec_items_offset);
         self.recs.truncate(self.rec_offset);
+        self.rec_fields.truncate(self.rec_fields_offset);
+        self.scratch_exprs.clear();
+        self.scratch_fields.clear();
         self.generation = self
             .generation
             .checked_add(1)
             .expect("arena generation overflow");
     }
 
-    /// Allocates a new expression in the arena.
-    pub fn alloc(&mut self, attrs: Attrs, value: Value) -> ExprRef {
+    #[inline]
+    pub fn reserve_for_tokens(&mut self, token_count: usize) {
+        let needed = token_count / 2;
+        if self.exprs.capacity() - self.exprs.len() < needed {
+            self.exprs.reserve(needed);
+            self.expr_heights.reserve(needed);
+        }
+    }
+
+    #[inline]
+    pub fn clear_scratch(&mut self) {
+        self.scratch_exprs.clear();
+        self.scratch_fields.clear();
+    }
+
+    #[inline]
+    pub fn scratch_expr_mark(&self) -> usize {
+        self.scratch_exprs.len()
+    }
+
+    #[inline]
+    pub fn push_scratch_expr(&mut self, expr: ExprRef) {
+        self.scratch_exprs.push(expr);
+    }
+
+    #[inline]
+    pub fn truncate_scratch_exprs(&mut self, mark: usize) {
+        self.scratch_exprs.truncate(mark);
+    }
+
+    #[inline]
+    pub fn commit_scratch_vec(&mut self, mark: usize) -> VecRef {
+        let start =
+            u32::try_from(self.vec_items.len()).expect("expression vector pool exceeded u32::MAX");
+        let len = u32::try_from(self.scratch_exprs.len() - mark)
+            .expect("expression list exceeded u32::MAX");
+        self.vec_items
+            .extend_from_slice(&self.scratch_exprs[mark..]);
+        self.scratch_exprs.truncate(mark);
+
+        let key = VecRef {
+            idx: self.vecs.len(),
+            generation: self.generation,
+        };
+        self.vecs.push(Slot {
+            generation: self.generation,
+            value: PoolRange { start, len },
+        });
+        key
+    }
+
+    #[inline]
+    pub fn scratch_field_mark(&self) -> usize {
+        self.scratch_fields.len()
+    }
+
+    #[inline]
+    pub fn push_scratch_field(&mut self, field: Field) {
+        self.scratch_fields.push(field);
+    }
+
+    #[inline]
+    pub fn truncate_scratch_fields(&mut self, mark: usize) {
+        self.scratch_fields.truncate(mark);
+    }
+
+    #[inline]
+    pub fn commit_scratch_rec(&mut self, mark: usize) -> RecRef {
+        let start =
+            u32::try_from(self.rec_fields.len()).expect("record field pool exceeded u32::MAX");
+        let len = u32::try_from(self.scratch_fields.len() - mark)
+            .expect("record field list exceeded u32::MAX");
+        self.rec_fields
+            .extend_from_slice(&self.scratch_fields[mark..]);
+        self.scratch_fields.truncate(mark);
+
+        let key = RecRef {
+            idx: self.recs.len(),
+            generation: self.generation,
+        };
+        self.recs.push(Slot {
+            generation: self.generation,
+            value: PoolRange { start, len },
+        });
+        key
+    }
+
+    /// Allocates a new expression in the arena with its precomputed AST height.
+    #[inline]
+    pub fn alloc_with_height(&mut self, attrs: Attrs, value: Value, height: u16) -> ExprRef {
         let key = ExprKey(self.hasher.hash_one(value));
         let ptr = ExprPtr {
             idx: self.exprs.len(),
@@ -222,8 +435,18 @@ impl ExprArena {
             generation: self.generation,
             value: Expr { attrs, value },
         });
+        self.expr_heights.push(height);
 
         ExprRef { key, ptr }
+    }
+
+    /// Returns the recorded AST height of an allocated expression.
+    #[inline]
+    pub fn height(&self, node_ref: ExprRef) -> usize {
+        self.expr_heights
+            .get(node_ref.ptr.idx)
+            .copied()
+            .unwrap_or(1) as usize
     }
 
     /// Retrieves a node from the arena using an [`ExprRef`].
@@ -231,6 +454,7 @@ impl ExprArena {
     /// # Panics
     ///
     /// Panics if the [`ExprRef`] is out of bounds or belongs to a freed arena generation.
+    #[inline]
     pub fn get(&self, node_ref: ExprRef) -> Expr {
         let slot = self
             .exprs
@@ -244,34 +468,45 @@ impl ExprArena {
     }
 
     /// Allocates a vector of expression references and returns a [`VecRef`] handle.
+    #[allow(dead_code)]
     pub fn alloc_vec(&mut self, values: Vec<ExprRef>) -> VecRef {
+        let start =
+            u32::try_from(self.vec_items.len()).expect("expression vector pool exceeded u32::MAX");
+        let len = u32::try_from(values.len()).expect("expression list exceeded u32::MAX");
+        self.vec_items.extend_from_slice(&values);
         let key = VecRef {
             idx: self.vecs.len(),
             generation: self.generation,
         };
         self.vecs.push(Slot {
             generation: self.generation,
-            value: values,
+            value: PoolRange { start, len },
         });
 
         key
     }
 
     /// Allocates a vector of record fields and returns a [`RecRef`] handle.
+    #[allow(dead_code)]
     pub fn alloc_rec(&mut self, values: Vec<Field>) -> RecRef {
+        let start =
+            u32::try_from(self.rec_fields.len()).expect("record field pool exceeded u32::MAX");
+        let len = u32::try_from(values.len()).expect("record field list exceeded u32::MAX");
+        self.rec_fields.extend_from_slice(&values);
         let key = RecRef {
             idx: self.recs.len(),
             generation: self.generation,
         };
         self.recs.push(Slot {
             generation: self.generation,
-            value: values,
+            value: PoolRange { start, len },
         });
 
         key
     }
 
     /// Returns the slice of expression references for the given [`VecRef`].
+    #[inline]
     pub fn vec(&self, ptr: VecRef) -> &[ExprRef] {
         let slot = self
             .vecs
@@ -281,20 +516,24 @@ impl ExprArena {
             slot.generation, ptr.generation,
             "stale VecRef from a freed arena generation"
         );
-        slot.value.as_slice()
+        let start = slot.value.start as usize;
+        &self.vec_items[start..start + slot.value.len as usize]
     }
 
     /// Returns the expression reference at index `idx` within the given [`VecRef`].
+    #[inline]
     pub fn vec_get(&self, ptr: VecRef, idx: usize) -> ExprRef {
         self.vec(ptr)[idx]
     }
 
     /// Returns an iterator over valid indices for the given [`VecRef`].
+    #[inline]
     pub fn vec_idxes(&self, ptr: VecRef) -> Range<usize> {
         0..self.vec(ptr).len()
     }
 
     /// Returns the slice of fields for the given [`RecRef`].
+    #[inline]
     pub fn rec(&self, ptr: RecRef) -> &[Field] {
         let slot = self
             .recs
@@ -304,17 +543,55 @@ impl ExprArena {
             slot.generation, ptr.generation,
             "stale RecRef from a freed arena generation"
         );
-        slot.value.as_slice()
+        let start = slot.value.start as usize;
+        &self.rec_fields[start..start + slot.value.len as usize]
     }
 
     /// Returns the field at index `idx` within the given [`RecRef`].
+    #[inline]
     pub fn rec_get(&self, ptr: RecRef, idx: usize) -> Field {
         self.rec(ptr)[idx]
     }
 
     /// Returns an iterator over valid indices for the given [`RecRef`].
+    #[inline]
     pub fn rec_idxes(&self, ptr: RecRef) -> Range<usize> {
         0..self.rec(ptr).len()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+enum ArgsBucket {
+    One(ArgsRef),
+    Many(Vec<ArgsRef>),
+}
+
+impl ArgsBucket {
+    #[inline]
+    fn as_slice(&self) -> &[ArgsRef] {
+        match self {
+            Self::One(ar) => std::slice::from_ref(ar),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+
+    fn push(&mut self, ar: ArgsRef) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, ar]);
+            }
+            Self::Many(vec) => vec.push(ar),
+        }
+    }
+
+    fn retain_below(&mut self, offset: usize) -> bool {
+        match self {
+            Self::One(ar) => ar.idx < offset,
+            Self::Many(vec) => {
+                vec.retain(|ar| ar.idx < offset);
+                !vec.is_empty()
+            }
+        }
     }
 }
 
@@ -340,12 +617,17 @@ pub(crate) struct TypeArena<H = FxBuildHasher> {
     type_offset: usize,
     pub(crate) rec_offset: usize,
     args_offset: usize,
+    #[serde(skip_serializing)]
+    arg_types_offset: usize,
 
     dedup_types: FxHashMap<Type, TypeRef>,
-    dedup_args: FxHashMap<u64, Vec<ArgsRef>>,
+    dedup_args: FxHashMap<u64, ArgsBucket>,
     types: Vec<Slot<Type>>,
     pub(crate) records: Vec<Slot<RecordSlot>>,
-    pub(crate) args: Vec<Slot<Vec<Type>>>,
+    #[serde(skip_serializing)]
+    record_pool: Vec<FxHashMap<StrRef, Type>>,
+    args: Vec<Slot<PoolRange>>,
+    arg_types: Vec<Type>,
     pub(crate) null_record_fields: rustc_hash::FxHashSet<(usize, StrRef)>,
     pub(crate) null_array_types: rustc_hash::FxHashSet<usize>,
     null_array_ref: Option<TypeRef>,
@@ -353,12 +635,27 @@ pub(crate) struct TypeArena<H = FxBuildHasher> {
     pub(crate) dirty_records: Vec<usize>,
 }
 
+#[inline]
+fn is_composite_type(tpe: Type) -> bool {
+    matches!(tpe, Type::Record(_) | Type::Array(_) | Type::App { .. })
+}
+
 impl<H: BuildHasher> TypeArena<H> {
+    pub fn reserve_for_stdlib(&mut self) {
+        self.types.reserve(16);
+        self.dedup_types.reserve(16);
+        self.args.reserve(16);
+        self.arg_types.reserve(32);
+        self.dedup_args.reserve(16);
+        self.records.reserve(4);
+    }
+
     /// Marks the current allocation state as the baseline.
     pub fn freeze(&mut self) {
         self.rec_offset = self.records.len();
         self.type_offset = self.types.len();
         self.args_offset = self.args.len();
+        self.arg_types_offset = self.arg_types.len();
         self.dirty_records.clear();
         self.generation = self
             .generation
@@ -377,23 +674,31 @@ impl<H: BuildHasher> TypeArena<H> {
             }
         }
 
-        self.records.truncate(self.rec_offset);
-        self.dirty_records.clear();
         let rec_offset = self.rec_offset;
-        self.null_record_fields
-            .retain(|&(rec_id, _)| rec_id < rec_offset);
-        self.null_array_types.retain(|&idx| idx < type_offset);
+        for mut slot in self.records.drain(rec_offset..) {
+            if self.record_pool.len() < MAX_POOLED_RECORD_MAPS {
+                slot.value.fields.clear();
+                self.record_pool.push(slot.value.fields);
+            }
+        }
+        self.dirty_records.clear();
+        if !self.null_record_fields.is_empty() {
+            self.null_record_fields
+                .retain(|&(rec_id, _)| rec_id < rec_offset);
+        }
+        if !self.null_array_types.is_empty() {
+            self.null_array_types.retain(|&idx| idx < type_offset);
+        }
         if self.null_array_ref.is_some_and(|r| r.idx >= type_offset) {
             self.null_array_ref = None;
         }
 
         if self.args.len() > self.args_offset {
             self.args.truncate(self.args_offset);
+            self.arg_types.truncate(self.arg_types_offset);
             let args_offset = self.args_offset;
-            for bucket in self.dedup_args.values_mut() {
-                bucket.retain(|ar| ar.idx < args_offset);
-            }
-            self.dedup_args.retain(|_, bucket| !bucket.is_empty());
+            self.dedup_args
+                .retain(|_, bucket| bucket.retain_below(args_offset));
         }
 
         self.generation = self
@@ -402,7 +707,17 @@ impl<H: BuildHasher> TypeArena<H> {
             .expect("arena generation overflow");
     }
 
+    #[inline]
+    pub fn take_record_map(&mut self, capacity: usize) -> FxHashMap<StrRef, Type> {
+        let mut map = self.record_pool.pop().unwrap_or_default();
+        if map.capacity() < capacity {
+            map.reserve(capacity);
+        }
+        map
+    }
+
     /// Registers a type and returns a deduplicated [`TypeRef`].
+    #[inline]
     pub fn register_type(&mut self, tpe: Type) -> TypeRef {
         match self.dedup_types.entry(tpe) {
             Entry::Occupied(entry) => *entry.get(),
@@ -422,12 +737,17 @@ impl<H: BuildHasher> TypeArena<H> {
         }
     }
 
+    #[inline]
     pub fn mutation_epoch(&self) -> u64 {
         self.mutation_epoch
     }
 
     /// Deep-clones `tpe` only if it references any frozen baseline `Record` (`id < rec_offset`).
+    #[inline]
     pub fn ensure_mutable_type(&mut self, tpe: Type) -> Type {
+        if !is_composite_type(tpe) {
+            return tpe;
+        }
         if self.has_frozen_record(tpe) {
             self.alloc_type(tpe)
         } else {
@@ -436,6 +756,18 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     fn has_frozen_record(&self, root: Type) -> bool {
+        if !is_composite_type(root) {
+            return false;
+        }
+        if let Type::Record(rec) = root {
+            if rec.id < self.rec_offset {
+                return true;
+            }
+            if !self.get_record(rec).values().any(|&v| is_composite_type(v)) {
+                return false;
+            }
+        }
+
         let mut visited = FxHashSet::default();
         let mut stack = vec![root];
         while let Some(tpe) = stack.pop() {
@@ -445,13 +777,29 @@ impl<H: BuildHasher> TypeArena<H> {
                         return true;
                     }
                     if visited.insert(rec.id) {
-                        stack.extend(self.get_record(rec).values().copied());
+                        for &v in self.get_record(rec).values() {
+                            if is_composite_type(v) {
+                                stack.push(v);
+                            }
+                        }
                     }
                 }
-                Type::Array(elem) => stack.push(self.get_type(elem)),
+                Type::Array(elem) => {
+                    let inner = self.get_type(elem);
+                    if is_composite_type(inner) {
+                        stack.push(inner);
+                    }
+                }
                 Type::App { args, result, .. } => {
-                    stack.extend(self.get_args(args.values).iter().copied());
-                    stack.push(self.get_type(result));
+                    for &arg in self.get_args(args.values) {
+                        if is_composite_type(arg) {
+                            stack.push(arg);
+                        }
+                    }
+                    let res = self.get_type(result);
+                    if is_composite_type(res) {
+                        stack.push(res);
+                    }
                 }
                 _ => {}
             }
@@ -461,6 +809,18 @@ impl<H: BuildHasher> TypeArena<H> {
 
     /// Returns `true` if `root` equals or transitively contains `Record` with `target_id` (iterative DAG occurs-check).
     pub fn type_references_record(&self, root: Type, target_id: usize) -> bool {
+        if !is_composite_type(root) {
+            return false;
+        }
+        if let Type::Record(rec) = root {
+            if rec.id == target_id {
+                return true;
+            }
+            if !self.get_record(rec).values().any(|&v| is_composite_type(v)) {
+                return false;
+            }
+        }
+
         let mut visited = FxHashSet::default();
         let mut stack = vec![root];
         while let Some(tpe) = stack.pop() {
@@ -470,13 +830,29 @@ impl<H: BuildHasher> TypeArena<H> {
                         return true;
                     }
                     if visited.insert(rec.id) {
-                        stack.extend(self.get_record(rec).values().copied());
+                        for &v in self.get_record(rec).values() {
+                            if is_composite_type(v) {
+                                stack.push(v);
+                            }
+                        }
                     }
                 }
-                Type::Array(elem) => stack.push(self.get_type(elem)),
+                Type::Array(elem) => {
+                    let inner = self.get_type(elem);
+                    if is_composite_type(inner) {
+                        stack.push(inner);
+                    }
+                }
                 Type::App { args, result, .. } => {
-                    stack.extend(self.get_args(args.values).iter().copied());
-                    stack.push(self.get_type(result));
+                    for &arg in self.get_args(args.values) {
+                        if is_composite_type(arg) {
+                            stack.push(arg);
+                        }
+                    }
+                    let res = self.get_type(result);
+                    if is_composite_type(res) {
+                        stack.push(res);
+                    }
                 }
                 _ => {}
             }
@@ -486,7 +862,11 @@ impl<H: BuildHasher> TypeArena<H> {
 
     /// Allocates a deep, independent copy of a type (preserving internal `Record` DAG sharing)
     /// so per-query type inference cannot mutate baseline or sibling record definitions.
+    #[inline]
     pub fn alloc_type(&mut self, tpe: Type) -> Type {
+        if !is_composite_type(tpe) {
+            return tpe;
+        }
         let mut memo = FxHashMap::default();
         self.alloc_type_inner(tpe, &mut memo)
     }
@@ -499,17 +879,46 @@ impl<H: BuildHasher> TypeArena<H> {
                 }
 
                 let is_open = self.is_record_open(rec);
+                let has_composite = self.get_record(rec).values().any(|&v| is_composite_type(v));
+                let has_nulls = !self.null_record_fields.is_empty();
+
+                if !has_composite && !has_nulls {
+                    let mut cloned_map = self.record_pool.pop().unwrap_or_default();
+                    cloned_map.clone_from(self.get_record(rec));
+
+                    let new_id = self.records.len();
+                    let key = Record {
+                        id: new_id,
+                        generation: self.generation,
+                        open: is_open,
+                    };
+                    self.records.push(Slot {
+                        generation: self.generation,
+                        value: RecordSlot {
+                            fields: cloned_map,
+                            open: is_open,
+                            parents: Vec::new(),
+                        },
+                    });
+                    memo.insert(rec.id, key);
+                    return Type::Record(key);
+                }
+
                 let fields: Vec<(StrRef, Type)> =
                     self.get_record(rec).iter().map(|(&k, &v)| (k, v)).collect();
 
-                let mut cloned_map =
-                    FxHashMap::with_capacity_and_hasher(fields.len(), FxBuildHasher);
+                let mut cloned_map = self.take_record_map(fields.len());
                 let mut null_keys = Vec::new();
+                let mut composite_vals = Vec::new();
                 for (k, v) in fields {
-                    if self.null_record_fields.contains(&(rec.id, k)) {
+                    if has_nulls && self.null_record_fields.contains(&(rec.id, k)) {
                         null_keys.push(k);
                     }
-                    cloned_map.insert(k, self.alloc_type_inner(v, memo));
+                    let cloned_v = self.alloc_type_inner(v, memo);
+                    if is_composite_type(cloned_v) {
+                        composite_vals.push(cloned_v);
+                    }
+                    cloned_map.insert(k, cloned_v);
                 }
 
                 let new_id = self.records.len();
@@ -518,7 +927,6 @@ impl<H: BuildHasher> TypeArena<H> {
                     generation: self.generation,
                     open: is_open,
                 };
-                let child_vals: Vec<Type> = cloned_map.values().copied().collect();
                 self.records.push(Slot {
                     generation: self.generation,
                     value: RecordSlot {
@@ -527,7 +935,7 @@ impl<H: BuildHasher> TypeArena<H> {
                         parents: Vec::new(),
                     },
                 });
-                for val in child_vals {
+                for val in composite_vals {
                     self.link_child_records(new_id, val);
                 }
                 for k in null_keys {
@@ -542,6 +950,9 @@ impl<H: BuildHasher> TypeArena<H> {
                     return self.alloc_null_array();
                 }
                 let elem = self.get_type(elem_ref);
+                if !is_composite_type(elem) {
+                    return Type::Array(elem_ref);
+                }
                 let cloned_elem = self.alloc_type_inner(elem, memo);
                 Type::Array(self.register_type(cloned_elem))
             }
@@ -572,6 +983,7 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     /// Creates an array type containing elements of the given type.
+    #[inline]
     pub fn alloc_array_of(&mut self, tpe: Type) -> Type {
         Type::Array(self.register_type(tpe))
     }
@@ -596,9 +1008,19 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     fn link_child_records(&mut self, parent_id: usize, root_val: Type) {
-        if parent_id < self.rec_offset {
+        if parent_id < self.rec_offset || !is_composite_type(root_val) {
             return;
         }
+        if let Type::Record(child) = root_val {
+            if child.id >= self.rec_offset {
+                let parents = &mut self.records[child.id].value.parents;
+                if !parents.contains(&parent_id) {
+                    parents.push(parent_id);
+                }
+            }
+            return;
+        }
+
         let mut stack = vec![root_val];
         while let Some(tpe) = stack.pop() {
             match tpe {
@@ -610,10 +1032,22 @@ impl<H: BuildHasher> TypeArena<H> {
                         }
                     }
                 }
-                Type::Array(elem) => stack.push(self.get_type(elem)),
+                Type::Array(elem) => {
+                    let inner = self.get_type(elem);
+                    if is_composite_type(inner) {
+                        stack.push(inner);
+                    }
+                }
                 Type::App { args, result, .. } => {
-                    stack.extend(self.get_args(args.values).iter().copied());
-                    stack.push(self.get_type(result));
+                    for &arg in self.get_args(args.values) {
+                        if is_composite_type(arg) {
+                            stack.push(arg);
+                        }
+                    }
+                    let res = self.get_type(result);
+                    if is_composite_type(res) {
+                        stack.push(res);
+                    }
                 }
                 _ => {}
             }
@@ -628,7 +1062,16 @@ impl<H: BuildHasher> TypeArena<H> {
             generation: self.generation,
             open: false,
         };
-        let child_vals: Vec<Type> = record.values().copied().collect();
+        let has_composite = record.values().any(|&v| is_composite_type(v));
+        let composite_vals: Vec<Type> = if has_composite && new_id >= self.rec_offset {
+            record
+                .values()
+                .copied()
+                .filter(|&v| is_composite_type(v))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.records.push(Slot {
             generation: self.generation,
             value: RecordSlot {
@@ -637,7 +1080,7 @@ impl<H: BuildHasher> TypeArena<H> {
                 parents: Vec::new(),
             },
         });
-        for val in child_vals {
+        for val in composite_vals {
             self.link_child_records(new_id, val);
         }
         key
@@ -651,7 +1094,16 @@ impl<H: BuildHasher> TypeArena<H> {
             generation: self.generation,
             open: true,
         };
-        let child_vals: Vec<Type> = record.values().copied().collect();
+        let has_composite = record.values().any(|&v| is_composite_type(v));
+        let composite_vals: Vec<Type> = if has_composite && new_id >= self.rec_offset {
+            record
+                .values()
+                .copied()
+                .filter(|&v| is_composite_type(v))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.records.push(Slot {
             generation: self.generation,
             value: RecordSlot {
@@ -660,7 +1112,7 @@ impl<H: BuildHasher> TypeArena<H> {
                 parents: Vec::new(),
             },
         });
-        for val in child_vals {
+        for val in composite_vals {
             self.link_child_records(new_id, val);
         }
         key
@@ -670,12 +1122,17 @@ impl<H: BuildHasher> TypeArena<H> {
     pub fn alloc_args(&mut self, args: &[Type]) -> ArgsRef {
         let hash = self.args_hasher.hash_one(args);
         if let Some(bucket) = self.dedup_args.get(&hash) {
-            for &ar in bucket {
-                if self.args[ar.idx].value == args {
+            for &ar in bucket.as_slice() {
+                if self.get_args(ar) == args {
                     return ar;
                 }
             }
         }
+
+        let start =
+            u32::try_from(self.arg_types.len()).expect("argument type pool exceeded u32::MAX");
+        let len = u32::try_from(args.len()).expect("argument list exceeded u32::MAX");
+        self.arg_types.extend_from_slice(args);
 
         let key = ArgsRef {
             idx: self.args.len(),
@@ -683,14 +1140,20 @@ impl<H: BuildHasher> TypeArena<H> {
         };
         self.args.push(Slot {
             generation: self.generation,
-            value: args.to_vec(),
+            value: PoolRange { start, len },
         });
-        self.dedup_args.entry(hash).or_default().push(key);
+        match self.dedup_args.entry(hash) {
+            Entry::Occupied(mut entry) => entry.get_mut().push(key),
+            Entry::Vacant(entry) => {
+                entry.insert(ArgsBucket::One(key));
+            }
+        }
 
         key
     }
 
     /// Retrieves the type for the given [`TypeRef`].
+    #[inline]
     pub fn get_type(&self, key: TypeRef) -> Type {
         let slot = self
             .types
@@ -704,6 +1167,7 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     /// Returns the field map for the given record.
+    #[inline]
     pub fn get_record(&self, key: Record) -> &FxHashMap<StrRef, Type> {
         let slot = self
             .records
@@ -717,6 +1181,7 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     /// Returns whether `key` is currently an open (extensible) record in the arena.
+    #[inline]
     pub fn is_record_open(&self, key: Record) -> bool {
         let slot = self
             .records
@@ -750,6 +1215,7 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     /// Returns the argument type slice for the given [`ArgsRef`].
+    #[inline]
     pub fn get_args(&self, key: ArgsRef) -> &[Type] {
         let slot = self
             .args
@@ -759,20 +1225,24 @@ impl<H: BuildHasher> TypeArena<H> {
             slot.generation, key.generation,
             "stale ArgsRef from a freed arena generation"
         );
-        slot.value.as_slice()
+        let start = slot.value.start as usize;
+        &self.arg_types[start..start + slot.value.len as usize]
     }
 
     /// Returns an iterator over valid indices for the given [`ArgsRef`].
+    #[inline]
     pub fn args_idxes(&self, key: ArgsRef) -> Range<usize> {
         0..self.get_args(key).len()
     }
 
     /// Returns the argument type at index `idx` for the given [`ArgsRef`].
+    #[inline]
     pub fn args_get(&self, key: ArgsRef, idx: usize) -> Type {
         self.get_args(key)[idx]
     }
 
     /// Returns the type of a field in the given record, or `None` if the field doesn't exist.
+    #[inline]
     pub fn record_get(&self, record: Record, field: StrRef) -> Option<Type> {
         self.get_record(record).get(&field).copied()
     }
@@ -789,9 +1259,11 @@ impl<H: BuildHasher> TypeArena<H> {
         rec_b.keys().all(|bk| rec_a.contains_key(bk))
     }
 
-    /// Creates an empty open record type.
+    /// Creates an empty open record type using a pooled map when available.
+    #[inline]
     pub fn instantiate_open_record(&mut self) -> Record {
-        self.alloc_open_record(FxHashMap::default())
+        let map = self.take_record_map(0);
+        self.alloc_open_record(map)
     }
 
     /// Sets the type of a field in the given record, inserting or updating as needed.
@@ -818,11 +1290,11 @@ impl<H: BuildHasher> TypeArena<H> {
             "stale Record handle from a freed arena generation"
         );
         if slot.value.fields.insert(field, value) != Some(value) {
-            if !matches!(value, Type::Unspecified) {
+            if !matches!(value, Type::Unspecified) && !self.null_record_fields.is_empty() {
                 self.null_record_fields.remove(&(record.id, field));
             }
             self.mutation_epoch += 1;
-            if matches!(value, Type::Record(_) | Type::Array(_) | Type::App { .. }) {
+            if is_composite_type(value) {
                 self.link_child_records(record.id, value);
                 self.dirty_records.push(record.id);
             }
@@ -837,7 +1309,7 @@ impl<H: BuildHasher> TypeArena<H> {
         );
         let slot = self
             .records
-            .get(record.id)
+            .get_mut(record.id)
             .expect("invalid Record index out of bounds");
         assert_eq!(
             slot.generation, record.generation,
@@ -849,6 +1321,7 @@ impl<H: BuildHasher> TypeArena<H> {
     }
 
     /// Returns the number of fields in the given record.
+    #[inline]
     pub fn record_len(&self, record: Record) -> usize {
         self.get_record(record).len()
     }
